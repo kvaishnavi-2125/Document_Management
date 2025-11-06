@@ -17,3 +17,24 @@ def test_classifier_expected_types():
     }
     for expected, text in cases.items():
         assert _classify(text).document_type == expected
+
+
+def test_claimed_category_rules_cover_sport_hotel_travel_and_entertainment():
+    cases = {
+        "sport_document": "sports club athlete tournament team roster match result",
+        "hotel_booking": "hotel reservation guest name check-in check-out room number",
+        "travel_document": "boarding pass flight booking travel itinerary PNR",
+        "entertainment_ticket": "movie ticket concert ticket event ticket venue show time",
+        "private_document": "private and confidential proprietary information personal use only",
+    }
+    for expected, text in cases.items():
+        assert _classify(text).document_type == expected
+
+
+def test_classification_uses_measured_size_as_scoring_evidence():
+    text = "SSC Secondary School Certificate Marksheet student result"
+    without_size = classify(text)
+    with_a4 = classify(text, size_info={"size_class": "A4", "confidence": 0.95})
+
+    assert "size:A4" in with_a4.evidence
+    assert with_a4.confidence > without_size.confidence

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import mimetypes
 from pathlib import Path
+import re
 
 from docvault.agent.core.audit import write_audit
 from docvault.agent.core.config import get_doc_types, get_settings, get_thresholds
 from docvault.agent.core.database import get_connection, init_db, json_dumps
 from docvault.agent.core.hashing import sha256_file
 from docvault.agent.core.logging_config import get_logger
+from docvault.agent.email_service import queue_automatic_email_actions
+from docvault.agent.core.protection import materialize_file, read_file_bytes
 from docvault.agent.pipeline.classifier import classify
 from docvault.agent.pipeline.decision_engine import decide
 from docvault.agent.pipeline.executor import move_document
@@ -22,7 +25,12 @@ from docvault.agent.search.search_service import refresh_fts
 logger = get_logger(__name__)
 
 
-def process_document(path: Path, sha256: str | None = None, reprocess_document_id: int | None = None) -> int:
+def process_document(
+    path: Path,
+    sha256: str | None = None,
+    reprocess_document_id: int | None = None,
+    location: str | None = None,
+) -> int:
     init_db()
     settings = get_settings()
     source = Path(path)
@@ -54,34 +62,36 @@ def process_document(path: Path, sha256: str | None = None, reprocess_document_i
                 status='processing', modified_at=CURRENT_TIMESTAMP
                 WHERE id=?
                 """,
-                (source.name, str(source), file_hash, source.stat().st_size, mimetypes.guess_type(source.name)[0], document_id),
+                (source.name, str(source), file_hash, len(read_file_bytes(source)), mimetypes.guess_type(source.name)[0], document_id),
             )
             write_audit(conn, document_id=document_id, action="reprocess_started", old_path=str(source), metadata={"sha256": file_hash})
         else:
             source_folder = source.parent
-            stat = source.stat()
+            file_size = len(read_file_bytes(source))
             cursor = conn.execute(
                 """
                 INSERT INTO documents(original_filename,current_filename,original_path,current_path,sha256,file_size,mime_type,status)
                 VALUES (?,?,?,?,?,?,?,?)
                 """,
-                (source.name, source.name, str(source), str(source), file_hash, stat.st_size, mimetypes.guess_type(source.name)[0], "processing"),
+                (source.name, source.name, str(source), str(source), file_hash, file_size, mimetypes.guess_type(source.name)[0], "processing"),
             )
             document_id = int(cursor.lastrowid)
             write_audit(conn, document_id=document_id, action="document_detected", old_path=str(source), metadata={"sha256": file_hash})
     try:
-        preprocessed = preprocess_document(source)
-        try:
-            ocr_pages = list(preprocessed.direct_text)
-            engine = OCREngine()
-            for index, image_path in enumerate(preprocessed.image_paths, start=len(ocr_pages) + 1):
-                ocr_pages.append(engine.ocr_image(image_path, page=index))
-        finally:
-            for image_path in preprocessed.image_paths:
-                image_path.unlink(missing_ok=True)
-                image_path.with_suffix(image_path.suffix + ".txt").unlink(missing_ok=True)
+        with materialize_file(source) as analysis_source:
+            preprocessed = preprocess_document(analysis_source)
+            try:
+                ocr_pages = list(preprocessed.direct_text)
+                if preprocessed.image_paths:
+                    engine = OCREngine()
+                    for index, image_path in enumerate(preprocessed.image_paths, start=len(ocr_pages) + 1):
+                        ocr_pages.append(engine.ocr_image(image_path, page=index))
+            finally:
+                for image_path in preprocessed.image_paths:
+                    image_path.unlink(missing_ok=True)
+                    image_path.with_suffix(image_path.suffix + ".txt").unlink(missing_ok=True)
+            size_info = _try_size(analysis_source)
         full_text = "\n\n".join(page.get("text", "") for page in ocr_pages)
-        size_info = _try_size(source)
         initial_fields = extract_fields("other", full_text)
         classification = classify(full_text, initial_fields, size_info)
         rules = get_doc_types().get(classification.document_type, {})
@@ -91,6 +101,11 @@ def process_document(path: Path, sha256: str | None = None, reprocess_document_i
         proposed_filename = generate_filename(classification.document_type, fields, source, file_hash)
         proposed_folder = route_folder(classification.document_type, source_folder)
         tags = tags_for(classification.document_type)
+        if location is not None:
+            normalized_location = " ".join(location.split())
+            if not normalized_location or len(normalized_location) > 100 or re.search(r"[\x00-\x1f\x7f]", location):
+                raise ValueError("Location must be 1-100 characters without control characters")
+            tags.append(f"location:{normalized_location}")
         with get_connection() as conn:
             conn.execute(
                 """
@@ -132,9 +147,11 @@ def process_document(path: Path, sha256: str | None = None, reprocess_document_i
             if decision["decision"] == "GREEN":
                 move_document(conn, document_id, source, proposed_folder, proposed_filename, file_hash)
                 conn.execute("UPDATE documents SET status='processed' WHERE id=?", (document_id,))
+                queue_automatic_email_actions(conn, document_id, classification.document_type, proposed_filename)
             elif decision["decision"] == "YELLOW" and not bool(get_thresholds().get("review_yellow", True)):
                 move_document(conn, document_id, source, proposed_folder, proposed_filename, file_hash)
                 conn.execute("UPDATE documents SET status='processed' WHERE id=?", (document_id,))
+                queue_automatic_email_actions(conn, document_id, classification.document_type, proposed_filename)
             else:
                 review_dir = settings.review_dir / classification.document_type
                 move_document(conn, document_id, source, review_dir, proposed_filename, file_hash)

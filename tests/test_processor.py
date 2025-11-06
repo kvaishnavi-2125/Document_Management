@@ -11,6 +11,7 @@ from PIL import Image
 from docvault.agent.core import database
 from docvault.agent.pipeline import processor
 from docvault.agent.pipeline import preprocess as preprocess_module
+from docvault.agent.pipeline import executor
 from docvault.agent.review import review_service
 
 
@@ -36,6 +37,7 @@ def isolated_processor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "get_connection",
         lambda: database.get_connection(db_path),
     )
+    monkeypatch.setattr(executor, "encrypt_file_at_rest", lambda path: None)
     monkeypatch.setattr(
         review_service,
         "route_folder",
@@ -142,3 +144,34 @@ def test_low_confidence_synthetic_document_review_and_approval(isolated_processo
             "SELECT COUNT(*) FROM audit_log WHERE document_id=? AND action='move'",
             (document_id,),
         ).fetchone()[0] == 2
+
+
+def test_text_document_is_processed_without_loading_ocr_and_keeps_location_tag(
+    isolated_processor,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    source = tmp_path / "notes.txt"
+    source.write_text("Unclassified personal notes for review.", encoding="utf-8")
+
+    class OCRMustNotLoad:
+        def __init__(self):
+            raise AssertionError("OCR should not load for a source with direct text")
+
+    monkeypatch.setattr(processor, "OCREngine", OCRMustNotLoad)
+
+    document_id = processor.process_document(source, location="Main office")
+
+    with database.get_connection(isolated_processor) as conn:
+        row = conn.execute("SELECT current_path FROM documents WHERE id=?", (document_id,)).fetchone()
+        location_tag = conn.execute(
+            """
+            SELECT t.name FROM tags t
+            JOIN document_tags dt ON dt.tag_id=t.id
+            WHERE dt.document_id=? AND t.name='location:Main office'
+            """,
+            (document_id,),
+        ).fetchone()
+    assert row is not None
+    assert Path(row["current_path"]).is_file()
+    assert location_tag is not None

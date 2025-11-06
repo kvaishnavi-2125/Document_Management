@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
+import re
 from typing import Any
 
 from docvault.agent.core.audit import write_audit
 from docvault.agent.core.database import get_connection, json_dumps, row_to_dict
+from docvault.agent.core.privacy import mask_aadhaar, mask_sensitive_document_payload
+from docvault.agent.email_service import queue_automatic_email_actions
 from docvault.agent.pipeline.executor import move_document
 from docvault.agent.pipeline.router import route_folder
 from docvault.agent.search.search_service import refresh_fts
+
+_LEARNING_STOP_WORDS = {
+    "about", "after", "also", "been", "date", "from", "have", "here",
+    "into", "name", "number", "please", "that", "this", "with", "xxxx",
+    "your",
+}
 
 
 def list_review_items() -> list[dict[str, Any]]:
@@ -40,9 +50,16 @@ def approve_document(document_id: int) -> dict[str, Any]:
             row["sha256"],
         )
         conn.execute("UPDATE documents SET status='approved', modified_at=CURRENT_TIMESTAMP WHERE id=?", (document_id,))
+        queue_automatic_email_actions(
+            conn,
+            document_id,
+            row["document_type"],
+            row["proposed_filename"] or row["current_filename"],
+        )
         write_audit(conn, document_id=document_id, action="review_approved")
         refresh_fts(conn, document_id)
-        return _review_payload(conn, document_id)
+        payload = _review_payload(conn, document_id)
+    return _write_back_if_enabled(document_id, payload)
 
 
 def correct_document(document_id: int, correction: dict[str, Any]) -> dict[str, Any]:
@@ -97,9 +114,36 @@ def correct_document(document_id: int, correction: dict[str, Any]) -> dict[str, 
             (document_id, doc_type, json_dumps(fields), filename, folder, json_dumps(tags)),
         )
         conn.execute("UPDATE documents SET status='corrected', modified_at=CURRENT_TIMESTAMP WHERE id=?", (document_id,))
+        current = conn.execute(
+            "SELECT document_type,current_filename FROM documents WHERE id=?",
+            (document_id,),
+        ).fetchone()
+        _learn_correction_keywords(conn, document_id, current["document_type"])
+        queue_automatic_email_actions(conn, document_id, current["document_type"], current["current_filename"])
         write_audit(conn, document_id=document_id, action="corrected", metadata=correction)
         refresh_fts(conn, document_id)
-        return _review_payload(conn, document_id)
+        payload = _review_payload(conn, document_id)
+    return _write_back_if_enabled(document_id, payload)
+
+
+def _write_back_if_enabled(document_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT s.writeback_enabled
+            FROM drive_files f JOIN drive_sources s ON s.id=f.source_id
+            WHERE f.document_id=?
+            """,
+            (document_id,),
+        ).fetchone()
+    if row and row["writeback_enabled"]:
+        try:
+            from docvault.agent.cloud.google_drive import writeback_drive_document
+
+            payload["drive_writeback"] = writeback_drive_document(document_id)
+        except Exception as exc:
+            payload["drive_writeback"] = {"status": "failed", "error": str(exc)}
+    return payload
 
 
 def _local_category_folder(folder: str | None, document_type: str, source_folder: Path) -> Path:
@@ -128,4 +172,29 @@ def _review_payload(conn, document_id: int) -> dict[str, Any]:
     )]
     text = conn.execute("SELECT text FROM ocr_text WHERE document_id=? ORDER BY page_number LIMIT 1", (document_id,)).fetchone()
     payload["ocr_preview"] = text["text"][:500] if text else ""
-    return payload
+    return mask_sensitive_document_payload(payload)
+
+
+def _learn_correction_keywords(conn, document_id: int, document_type: str) -> None:
+    text = "\n".join(
+        row["text"]
+        for row in conn.execute(
+            "SELECT text FROM ocr_text WHERE document_id=? ORDER BY page_number",
+            (document_id,),
+        )
+    )
+    tokens = [
+        token.casefold()
+        for token in re.findall(r"[^\W_]{4,}", mask_aadhaar(text), flags=re.UNICODE)
+        if any(character.isalpha() for character in token)
+        and token.casefold() not in _LEARNING_STOP_WORDS
+    ]
+    terms = [term for term, _ in Counter(tokens).most_common(12)]
+    conn.execute("DELETE FROM correction_keywords WHERE document_id=?", (document_id,))
+    conn.executemany(
+        """
+        INSERT INTO correction_keywords(document_id,document_type,term)
+        VALUES (?,?,?)
+        """,
+        [(document_id, document_type, term) for term in terms],
+    )

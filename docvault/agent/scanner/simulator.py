@@ -26,4 +26,4 @@ class SimulatedScanner(ScannerAdapter):
             draw.text((140, 160), "SYNTHETIC / SAMPLE / NOT VALID\nPassport Sample\nName: Riya Sharma\nPassport: Z1234567", fill="black")
         output = settings.samples_dir / "simulated_scan.png"
         image.save(output, dpi=(dpi, dpi))
-        return ScanResult(output, dpi, image.width, image.height)
+        return ScanResult(output, dpi, image.width, image.height, dpi)

@@ -146,13 +146,13 @@ electricity_bill:
   expected_fields: ["customer_name", "provider", "bill_number", "bill_date", "amount", "due_date"]
   filename_template: "Electricity_Bill_{customer_name}_{bill_date}"
   destination_folder: "Finance"
-  tags: ["finance", "utility", "bill"]
+  tags: ["finance", "utility", "bill", "power"]
 medical_report:
   keywords: ["medical report", "pathology", "diagnosis", "patient"]
   expected_fields: ["name", "date"]
   filename_template: "Medical_Report_{name}_{date}"
   destination_folder: "Medical"
-  tags: ["medical"]
+  tags: ["medical", "hospital"]
 insurance:
   keywords: ["insurance", "policy", "premium", "sum insured"]
   expected_fields: ["policy_number", "holder_name", "start_date", "expiry_date"]
@@ -189,6 +189,36 @@ caste_certificate:
   filename_template: "Caste_Certificate_{name}_{date}"
   destination_folder: "Identity"
   tags: ["identity", "certificate", "government"]
+sport_document:
+  keywords: ["sports club", "sports registration", "tournament", "athlete", "team roster", "match result", "sports federation"]
+  expected_fields: []
+  filename_template: "Sports_Document_{sha8}"
+  destination_folder: "Sports"
+  tags: ["sport", "personal"]
+hotel_booking:
+  keywords: ["hotel booking", "hotel reservation", "check-in", "check-out", "guest name", "room number"]
+  expected_fields: []
+  filename_template: "Hotel_Booking_{sha8}"
+  destination_folder: "Travel"
+  tags: ["travel", "hotel"]
+travel_document:
+  keywords: ["boarding pass", "flight booking", "train ticket", "bus ticket", "travel itinerary", "pnr"]
+  expected_fields: []
+  filename_template: "Travel_Document_{sha8}"
+  destination_folder: "Travel"
+  tags: ["travel"]
+entertainment_ticket:
+  keywords: ["movie ticket", "concert ticket", "event ticket", "admission ticket", "show time", "venue"]
+  expected_fields: []
+  filename_template: "Entertainment_Ticket_{sha8}"
+  destination_folder: "Entertainment"
+  tags: ["entertainment", "ticket"]
+private_document:
+  keywords: ["confidential", "private and confidential", "personal use only", "proprietary information", "not for public distribution"]
+  expected_fields: []
+  filename_template: "Private_Document_{sha8}"
+  destination_folder: "Private"
+  tags: ["private", "confidential"]
 other:
   keywords: []
   expected_fields: []

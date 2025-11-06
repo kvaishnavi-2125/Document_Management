@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from docvault.agent.core import database
+from docvault.agent.pipeline import classifier
 from docvault.agent.review import review_service
 
 
@@ -111,3 +112,80 @@ def test_corrected_folder_cannot_escape_original_local_folder(review_store):
             document_id,
             {"folder": str(Path("outside").resolve())},
         )
+
+
+def test_corrections_train_keyword_classifier_after_two_distinct_documents(
+    review_store,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path, local_folder, _, first_id = review_store
+    vocabulary = "mumbai alphaaccount zelvodistrict qwertyinvoice"
+    sources = []
+    with database.get_connection(db_path) as conn:
+        conn.execute(
+            "INSERT INTO ocr_text(document_id,page_number,text) VALUES (?,?,?)",
+            (first_id, 1, vocabulary),
+        )
+        for index in range(2):
+            source = tmp_path / f"learning-{index}.txt"
+            source_content = f"private document {index}"
+            source.write_text(source_content, encoding="utf-8")
+            sources.append(source)
+            cursor = conn.execute(
+                """
+                INSERT INTO documents(
+                    original_filename,current_filename,original_path,current_path,sha256,
+                    document_type,decision,status,proposed_filename,proposed_folder
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    source.name,
+                    source.name,
+                    str(local_folder / source.name),
+                    str(source),
+                    hashlib.sha256(source_content.encode("utf-8")).hexdigest(),
+                    "other",
+                    "YELLOW",
+                    "review_recommended",
+                    source.name,
+                    str(local_folder / "other"),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO ocr_text(document_id,page_number,text) VALUES (?,?,?)",
+                (cursor.lastrowid, 1, vocabulary),
+            )
+            if index == 0:
+                second_id = cursor.lastrowid
+
+    for document_id in (first_id, second_id):
+        review_service.correct_document(document_id, {"document_type": "private_document"})
+    with database.get_connection(db_path) as conn:
+        learned = conn.execute(
+            """
+            SELECT term,COUNT(DISTINCT document_id) AS examples
+            FROM correction_keywords
+            WHERE document_type='private_document'
+            GROUP BY term
+            """
+        ).fetchall()
+    assert len(learned) == 4
+    assert all(row["examples"] == 2 for row in learned)
+
+    monkeypatch.setattr(
+        classifier,
+        "get_settings",
+        lambda: type("Settings", (), {"database_path": db_path})(),
+    )
+    monkeypatch.setattr(classifier, "init_db", lambda: database.init_db(db_path))
+    monkeypatch.setattr(
+        classifier,
+        "get_connection",
+        lambda: database.get_connection(db_path),
+    )
+    monkeypatch.setattr(classifier, "_LEARNING_SCHEMA_PATH", None)
+
+    result = classifier.classify(vocabulary)
+    assert result.document_type == "private_document"
+    assert len([item for item in result.evidence if item.startswith("learned_keyword:")]) == 4

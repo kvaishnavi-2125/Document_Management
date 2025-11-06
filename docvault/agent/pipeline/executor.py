@@ -5,6 +5,7 @@ from pathlib import Path
 
 from docvault.agent.core.audit import write_audit
 from docvault.agent.core.hashing import sha256_file
+from docvault.agent.core.protection import decrypt_file_from_storage, encrypt_file_at_rest
 
 from .naming import unique_path
 
@@ -20,12 +21,27 @@ def move_document(conn, document_id: int, source: Path, destination_dir: Path, f
     destination_dir.mkdir(parents=True, exist_ok=True)
     intended_destination = destination_dir / filename
     if source.resolve() == intended_destination.resolve():
+        resolved_source = str(source.resolve())
+        SELF_WRITTEN_PATHS.add(resolved_source)
+        try:
+            encrypt_file_at_rest(source)
+        except Exception:
+            SELF_WRITTEN_PATHS.discard(resolved_source)
+            raise
+        SELF_WRITTEN_PATHS.add(resolved_source)
         return source
     destination = unique_path(destination_dir / filename)
     old_path = str(source)
     shutil.move(str(source), str(destination))
     if not destination.exists():
         raise RuntimeError(f"Move verification failed: {destination}")
+    SELF_WRITTEN_PATHS.add(str(destination.resolve()))
+    try:
+        encrypt_file_at_rest(destination)
+    except Exception:
+        SELF_WRITTEN_PATHS.discard(str(destination.resolve()))
+        shutil.move(str(destination), str(source))
+        raise
     SELF_WRITTEN_PATHS.add(str(destination.resolve()))
     write_audit(
         conn,
@@ -61,6 +77,11 @@ def revert_document(conn, document_id: int) -> Path:
     original.parent.mkdir(parents=True, exist_ok=True)
     destination = unique_path(original)
     shutil.move(str(current), str(destination))
+    try:
+        decrypt_file_from_storage(destination)
+    except Exception:
+        shutil.move(str(destination), str(current))
+        raise
     write_audit(
         conn,
         document_id=document_id,

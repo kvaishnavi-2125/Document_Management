@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any
+from typing import Any, Iterable
+
+from docvault.agent.core.config import get_doc_types, get_thresholds
 
 from .classifier import classify
+from .decision_engine import decide
+from .extractor import extract_fields
 
 
 SYNTHETIC_CASES = (
@@ -81,4 +85,101 @@ def run_synthetic_evaluation() -> dict[str, Any]:
             for expected in sorted(per_class)
         },
         "predictions": predictions,
+    }
+
+
+def run_labeled_evaluation(
+    records: Iterable[dict[str, Any]],
+    dataset_name: str = "user_labeled_dataset",
+) -> dict[str, Any]:
+    rows = list(records)
+    if not rows:
+        raise ValueError("The labeled dataset must contain at least one record")
+
+    modes = {
+        "rules_only": {"include_fields": False, "include_size": False},
+        "rules_plus_size": {"include_fields": False, "include_size": True},
+        "all_features": {"include_fields": True, "include_size": True},
+    }
+    metrics: dict[str, dict[str, Any]] = {
+        mode: {
+            "correct": 0,
+            "auto_filed_count": 0,
+            "auto_filed_error_count": 0,
+            "predictions": [],
+        }
+        for mode in modes
+    }
+    for index, record in enumerate(rows, start=1):
+        text = str(record.get("text") or "")
+        expected = str(record.get("expected") or "").strip()
+        if not expected:
+            raise ValueError(f"Record {index} is missing its expected category")
+        size_class = str(record.get("size_class") or "").strip()
+        size_info = {"size_class": size_class} if size_class else None
+
+        for mode, features in modes.items():
+            fields = None
+            if features["include_fields"]:
+                initial_fields = extract_fields("other", text)
+                first_pass = classify(
+                    text,
+                    initial_fields,
+                    size_info,
+                    include_fields=True,
+                    include_size=features["include_size"],
+                )
+                rules = get_doc_types().get(first_pass.document_type, {})
+                fields = extract_fields(
+                    first_pass.document_type,
+                    text,
+                    rules.get("expected_fields", []),
+                )
+            result = classify(
+                text,
+                fields,
+                size_info,
+                include_fields=features["include_fields"],
+                include_size=features["include_size"],
+            )
+            correct = result.document_type == expected
+            status = decide(result.confidence)["decision"]
+            auto_filed = status == "GREEN" or (
+                status == "YELLOW" and not bool(get_thresholds().get("review_yellow", True))
+            )
+            mode_metrics = metrics[mode]
+            mode_metrics["correct"] += int(correct)
+            if auto_filed:
+                mode_metrics["auto_filed_count"] += 1
+                mode_metrics["auto_filed_error_count"] += int(not correct)
+            mode_metrics["predictions"].append(
+                {
+                    "record": record.get("id", index),
+                    "expected": expected,
+                    "predicted": result.document_type,
+                    "confidence": result.confidence,
+                    "decision": status,
+                    "auto_filed": auto_filed,
+                    "correct": correct,
+                }
+            )
+
+    results = {}
+    for mode, mode_metrics in metrics.items():
+        auto_filed_count = mode_metrics["auto_filed_count"]
+        results[mode] = {
+            "accuracy": mode_metrics["correct"] / len(rows),
+            "auto_filed_count": auto_filed_count,
+            "auto_filed_error_count": mode_metrics["auto_filed_error_count"],
+            "auto_filed_error_rate": (
+                mode_metrics["auto_filed_error_count"] / auto_filed_count
+                if auto_filed_count
+                else None
+            ),
+            "predictions": mode_metrics["predictions"],
+        }
+    return {
+        "dataset": dataset_name,
+        "sample_count": len(rows),
+        "ablation": results,
     }

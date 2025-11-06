@@ -14,6 +14,7 @@ from starlette.datastructures import UploadFile
 
 from docvault.agent.api import routes_documents, routes_tools
 from docvault.agent.core import config, database, watched_folders
+from docvault.agent.core.protection import read_file_bytes
 from docvault.agent.pipeline.evaluation import run_synthetic_evaluation
 from docvault.agent import runtime
 
@@ -109,7 +110,7 @@ def test_multi_import_reports_per_file_results_and_enforces_size_limit(
     response = asyncio.run(import_batch())
     assert response.status_code == 207
     assert response.body
-    assert (inbox / "small.pdf").read_bytes() == b"1234"
+    assert read_file_bytes(inbox / "small.pdf") == b"1234"
     assert not list(inbox.glob("*.upload"))
     assert not list(inbox.glob(".*.upload"))
 

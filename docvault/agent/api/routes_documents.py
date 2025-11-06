@@ -3,6 +3,7 @@ from __future__ import annotations
 from io import BytesIO
 import logging
 import os
+import textwrap
 from uuid import uuid4
 from pathlib import Path
 from typing import Literal
@@ -10,15 +11,25 @@ from typing import Literal
 import fitz
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+from starlette.background import BackgroundTask
 
+from docvault.agent.core.audit import write_audit
 from docvault.agent.core.config import get_settings
 from docvault.agent.core.database import get_connection, row_to_dict
 from docvault.agent.core.hashing import sha256_file
-from docvault.agent.pipeline.preprocess import SUPPORTED_EXTENSIONS
+from docvault.agent.core.protection import (
+    create_plaintext_temporary,
+    encrypt_file_at_rest,
+    read_file_bytes,
+    schedule_temporary_cleanup,
+)
+from docvault.agent.core.privacy import contains_aadhaar, mask_sensitive_document_payload
+from docvault.agent.pipeline.preprocess import SUPPORTED_EXTENSIONS, extract_source_text
 from docvault.agent.pipeline.executor import SELF_WRITTEN_PATHS, revert_document
 from docvault.agent.pipeline.processor import process_document
 from docvault.agent.pipeline.naming import unique_path
+from docvault.agent.pipeline.printing import PRINTABLE_EXTENSIONS, create_authenticated_print_copy
 
 from .auth import require_token
 
@@ -35,6 +46,25 @@ def _render_preview(content: bytes, extension: str) -> bytes:
             rect = page.rect
             scale = min(150 / 72, 4096 / max(rect.width, rect.height, 1))
             return page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png")
+
+    if extension in {".docx", ".html", ".htm", ".txt"}:
+        text = extract_source_text(content, extension)
+        preview = Image.new("RGB", (1000, 1400), "white")
+        draw = ImageDraw.Draw(preview)
+        try:
+            font = ImageFont.truetype("arial.ttf", 18)
+        except OSError:
+            font = ImageFont.load_default()
+        display_text = text.encode("cp1252", errors="replace").decode("cp1252")
+        lines = [
+            line
+            for paragraph in display_text.splitlines()
+            for line in (textwrap.wrap(paragraph, width=94) or [""])
+        ][:70]
+        draw.multiline_text((40, 40), "\n".join(lines), fill=(25, 25, 25), font=font, spacing=8)
+        output = BytesIO()
+        preview.save(output, format="PNG")
+        return output.getvalue()
 
     with Image.open(BytesIO(content)) as image:
         image.seek(0)
@@ -66,6 +96,7 @@ async def _store_upload(
     settings.inbox_dir.mkdir(parents=True, exist_ok=True)
     temporary = settings.inbox_dir / f".{uuid4().hex}.upload"
     final_path: Path | None = None
+    watcher_suppressed = False
     size = 0
     try:
         with temporary.open("xb") as destination:
@@ -85,7 +116,16 @@ async def _store_upload(
                 for folder, recursive in load_watch_targets()
             ):
                 SELF_WRITTEN_PATHS.add(str(final_path.resolve()))
+                watcher_suppressed = True
         temporary.replace(final_path)
+        try:
+            encrypt_file_at_rest(final_path)
+        except Exception:
+            final_path.unlink(missing_ok=True)
+            SELF_WRITTEN_PATHS.discard(str(final_path.resolve()))
+            raise
+        if watcher_suppressed:
+            SELF_WRITTEN_PATHS.add(str(final_path.resolve()))
         return final_path
     except OSError:
         if final_path is not None:
@@ -199,21 +239,54 @@ def process_inbox():
 
 
 @router.get("/{document_id}/preview")
-def document_preview(document_id: int):
+def document_preview(document_id: int, reveal: bool = False):
     with get_connection() as conn:
         row = conn.execute("SELECT current_path FROM documents WHERE id=?", (document_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Document not found")
+        has_aadhaar = conn.execute(
+            "SELECT 1 FROM fields WHERE document_id=? AND field_name='aadhaar_number' LIMIT 1",
+            (document_id,),
+        ).fetchone() is not None
+        if not has_aadhaar:
+            has_aadhaar = any(
+                contains_aadhaar(text_row["text"])
+                for text_row in conn.execute(
+                    "SELECT text FROM ocr_text WHERE document_id=?",
+                    (document_id,),
+                )
+            )
+        if has_aadhaar and reveal:
+            write_audit(
+                conn,
+                document_id=document_id,
+                action="sensitive_document_preview_revealed",
+                metadata={"field": "aadhaar_number"},
+            )
     path = Path(row["current_path"])
     if not path.is_file():
         raise HTTPException(404, "Document file missing")
     if path.stat().st_size > get_settings().max_upload_bytes:
         raise HTTPException(413, "Document exceeds the configured preview size limit")
     try:
-        preview = _render_preview(path.read_bytes(), path.suffix.lower())
+        preview = (
+            _redacted_sensitive_preview()
+            if has_aadhaar and not reveal
+            else _render_preview(read_file_bytes(path), path.suffix.lower())
+        )
     except (fitz.FileDataError, OSError, ValueError) as exc:
         raise HTTPException(400, "Could not render a preview for this document") from exc
     return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+def _redacted_sensitive_preview() -> bytes:
+    preview = Image.new("RGB", (1000, 1400), "white")
+    draw = ImageDraw.Draw(preview)
+    text = "Sensitive Aadhaar-bearing preview hidden.\nUse the reveal control to view the source."
+    draw.multiline_text((40, 40), text, fill=(55, 65, 81), font=ImageFont.load_default(), spacing=8)
+    output = BytesIO()
+    preview.save(output, format="PNG")
+    return output.getvalue()
 
 
 @router.get("/{document_id}/download")
@@ -225,10 +298,12 @@ def download_document(document_id: int):
     path = Path(row["current_path"])
     if not path.is_file():
         raise HTTPException(404, "Document file missing")
+    plaintext_path = create_plaintext_temporary(path)
     return FileResponse(
-        path,
+        plaintext_path,
         filename=Path(row["current_filename"]).name,
         headers={"Cache-Control": "no-store"},
+        background=BackgroundTask(plaintext_path.unlink, missing_ok=True),
     )
 
 
@@ -238,17 +313,41 @@ def print_document(document_id: int):
     if startfile is None:
         raise HTTPException(501, "Printing is available only on Windows")
     with get_connection() as conn:
-        row = conn.execute("SELECT current_path FROM documents WHERE id=?", (document_id,)).fetchone()
+        row = conn.execute("SELECT current_path,sha256 FROM documents WHERE id=?", (document_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "Document not found")
     path = Path(row["current_path"])
     if not path.is_file():
         raise HTTPException(404, "Document file missing")
+    if path.suffix.lower() not in PRINTABLE_EXTENSIONS:
+        raise HTTPException(415, "Authenticated printing currently supports PDF and image documents")
+    if sha256_file(path) != row["sha256"]:
+        raise HTTPException(409, "The document changed since it was indexed; reprocess it before printing")
+    settings = get_settings()
+    print_copy = settings.data_dir / "print_jobs" / f"document_{document_id}_{uuid4().hex}.pdf"
+    plaintext_source = create_plaintext_temporary(path)
+    plaintext_print_copy: Path | None = None
     try:
-        startfile(str(path), "print")
+        create_authenticated_print_copy(plaintext_source, print_copy, document_id, row["sha256"])
+        encrypt_file_at_rest(print_copy)
+        plaintext_print_copy = create_plaintext_temporary(print_copy)
+        startfile(str(plaintext_print_copy), "print")
+    except (fitz.FileDataError, ValueError) as exc:
+        raise HTTPException(422, "An authenticated print copy could not be created for this document") from exc
     except OSError as exc:
         raise HTTPException(500, "The document could not be sent to the default printer") from exc
-    return {"document_id": document_id, "status": "sent_to_printer"}
+    finally:
+        plaintext_source.unlink(missing_ok=True)
+        if plaintext_print_copy is not None:
+            schedule_temporary_cleanup(plaintext_print_copy)
+    with get_connection() as conn:
+        write_audit(
+            conn,
+            document_id=document_id,
+            action="authenticated_print",
+            metadata={"sha256": row["sha256"], "print_copy": str(print_copy)},
+        )
+    return {"document_id": document_id, "status": "sent_to_printer", "authentication_mark": True}
 
 
 @router.get("/{document_id}")
@@ -259,9 +358,61 @@ def document(document_id: int):
             raise HTTPException(404, "Document not found")
         payload = row_to_dict(row)
         payload["fields"] = [row_to_dict(r) for r in conn.execute("SELECT * FROM fields WHERE document_id=?", (document_id,))]
-        ocr = conn.execute("SELECT text FROM ocr_text WHERE document_id=? ORDER BY page_number LIMIT 1", (document_id,)).fetchone()
-        payload["ocr_preview"] = ocr["text"][:1000] if ocr else ""
-        return payload
+        ocr_rows = conn.execute(
+            "SELECT text FROM ocr_text WHERE document_id=? ORDER BY page_number",
+            (document_id,),
+        ).fetchall()
+        payload["ocr_preview"] = ocr_rows[0]["text"][:1000] if ocr_rows else ""
+        payload["contains_aadhaar"] = bool(
+            any(
+                field["field_name"] == "aadhaar_number"
+                for field in payload["fields"]
+            )
+            or any(contains_aadhaar(text_row["text"]) for text_row in ocr_rows)
+        )
+        return mask_sensitive_document_payload(payload)
+
+
+@router.post("/{document_id}/reveal-sensitive")
+def reveal_sensitive_fields(document_id: int):
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT field_value FROM fields WHERE document_id=? AND field_name='aadhaar_number' ORDER BY id DESC LIMIT 1",
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            document = conn.execute(
+                "SELECT 1 FROM documents WHERE id=?",
+                (document_id,),
+            ).fetchone()
+            if not document:
+                raise HTTPException(404, "Document not found")
+            ocr_text = "\n".join(
+                text_row["text"]
+                for text_row in conn.execute(
+                    "SELECT text FROM ocr_text WHERE document_id=?",
+                    (document_id,),
+                )
+            )
+            if not contains_aadhaar(ocr_text):
+                return {"document_id": document_id, "fields": {}}
+            write_audit(
+                conn,
+                document_id=document_id,
+                action="sensitive_field_revealed",
+                metadata={"field": "aadhaar_number", "detected_in_ocr": True},
+            )
+            return {"document_id": document_id, "fields": {}}
+        write_audit(
+            conn,
+            document_id=document_id,
+            action="sensitive_field_revealed",
+            metadata={"field": "aadhaar_number"},
+        )
+        return {
+            "document_id": document_id,
+            "fields": {"aadhaar_number": row["field_value"]},
+        }
 
 
 @router.post("/reprocess/{document_id}")

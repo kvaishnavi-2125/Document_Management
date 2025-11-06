@@ -15,7 +15,7 @@ KNOWN_SIZES = {
 }
 
 
-def measure_document_size(image_path: Path, dpi: int | None = None) -> dict:
+def measure_document_size(image_path: Path, dpi: int | tuple[int, int] | None = None) -> dict:
     suffix = image_path.suffix.lower()
     if suffix == ".pdf":
         return {"size_class": "UNKNOWN", "width_mm": None, "height_mm": None, "confidence": 0.0}
@@ -23,7 +23,10 @@ def measure_document_size(image_path: Path, dpi: int | None = None) -> dict:
     if image is None:
         raise ValueError(f"Unreadable image: {image_path}")
     actual_dpi = dpi or _read_dpi(image_path)
-    if not actual_dpi:
+    if actual_dpi is None:
+        return {"size_class": "UNKNOWN", "width_mm": None, "height_mm": None, "confidence": 0.0}
+    dpi_x, dpi_y = (actual_dpi, actual_dpi) if isinstance(actual_dpi, int) else actual_dpi
+    if dpi_x <= 0 or dpi_y <= 0:
         return {"size_class": "UNKNOWN", "width_mm": None, "height_mm": None, "confidence": 0.0}
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -36,8 +39,8 @@ def measure_document_size(image_path: Path, dpi: int | None = None) -> dict:
         w, h = rect[1]
         if w == 0 or h == 0:
             h, w = image.shape[:2]
-    width_mm = min(w, h) / actual_dpi * 25.4
-    height_mm = max(w, h) / actual_dpi * 25.4
+    dimensions = sorted((w / dpi_x * 25.4, h / dpi_y * 25.4))
+    width_mm, height_mm = dimensions
     size_class, confidence = classify_size(width_mm, height_mm)
     return {"size_class": size_class, "width_mm": round(width_mm, 2), "height_mm": round(height_mm, 2), "confidence": confidence}
 
@@ -54,9 +57,11 @@ def classify_size(width_mm: float, height_mm: float) -> tuple[str, float]:
     return best
 
 
-def _read_dpi(path: Path) -> int | None:
+def _read_dpi(path: Path) -> tuple[int, int] | None:
     with Image.open(path) as image:
         dpi = image.info.get("dpi")
         if not dpi:
             return None
-        return int(round(float(dpi[0])))
+        dpi_x = int(round(float(dpi[0])))
+        dpi_y = int(round(float(dpi[1] if len(dpi) > 1 else dpi[0])))
+        return (dpi_x, dpi_y) if dpi_x > 0 and dpi_y > 0 else None

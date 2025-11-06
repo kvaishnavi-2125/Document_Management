@@ -5,6 +5,8 @@ from PIL import Image
 from fastapi.testclient import TestClient
 
 from docvault.agent.api.main import app
+from docvault.agent.core.database import get_connection
+from docvault.agent.core.watched_folders import add_watched_folder, remove_watched_folder
 
 
 def test_api_health_and_auth():
@@ -48,3 +50,125 @@ def test_document_preview_renders_uploaded_image_and_pdf():
     assert pdf_response.status_code == 200
     assert pdf_response.headers["content-type"] == "image/png"
     assert Image.open(BytesIO(pdf_response.content)).width > 120
+
+
+def test_document_preview_renders_text_formats():
+    client = TestClient(app)
+    headers = {"X-API-Token": "dev-local-token"}
+    response = client.post(
+        "/api/documents/preview",
+        headers=headers,
+        files={"file": ("notes.html", b"<h1>Travel</h1><p>Hotel booking</p>", "text/html")},
+    )
+
+    assert response.status_code == 200
+    assert Image.open(BytesIO(response.content)).size == (1000, 1400)
+
+
+def test_organization_dry_run_does_not_change_source_or_database(tmp_path):
+    folder = tmp_path / "approved"
+    folder.mkdir()
+    source = folder / "travel.txt"
+    source.write_text("Travel itinerary and hotel booking confirmation", encoding="utf-8")
+    add_watched_folder(folder)
+    try:
+        with get_connection() as conn:
+            before = conn.execute("SELECT COUNT(*) AS count FROM documents").fetchone()["count"]
+        response = TestClient(app).post(
+            "/api/organize/dry-run",
+            headers={"X-API-Token": "dev-local-token"},
+            json={"folder": str(folder)},
+        )
+        assert response.status_code == 200
+        result = response.json()
+        assert result["dry_run"] is True
+        assert result["count"] == 1
+        assert result["plans"][0]["proposed_filename"].endswith(".txt")
+        assert source.read_text(encoding="utf-8") == "Travel itinerary and hotel booking confirmation"
+        with get_connection() as conn:
+            after = conn.execute("SELECT COUNT(*) AS count FROM documents").fetchone()["count"]
+        assert after == before
+    finally:
+        remove_watched_folder(folder)
+
+
+def test_merge_pdf_combines_pdf_and_image_documents(tmp_path):
+    pdf_path = tmp_path / "source.pdf"
+    pdf = fitz.open()
+    pdf.new_page(width=120, height=80)
+    pdf.save(pdf_path)
+    pdf.close()
+
+    image_path = tmp_path / "source.png"
+    Image.new("RGB", (80, 120), color="white").save(image_path)
+    with get_connection() as conn:
+        ids = []
+        for path in (pdf_path, image_path):
+            cursor = conn.execute(
+                """
+                INSERT INTO documents(
+                    original_filename,current_filename,original_path,current_path,sha256,status
+                ) VALUES (?,?,?,?,?,?)
+                """,
+                (path.name, path.name, str(path), str(path), path.name, "processed"),
+            )
+            ids.append(cursor.lastrowid)
+    try:
+        response = TestClient(app).post(
+            "/api/documents/merge-pdf",
+            headers={"X-API-Token": "dev-local-token"},
+            json={"ids": ids},
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/pdf"
+        with fitz.open(stream=response.content, filetype="pdf") as merged:
+            assert merged.page_count == 2
+    finally:
+        with get_connection() as conn:
+            conn.executemany("DELETE FROM documents WHERE id=?", [(document_id,) for document_id in ids])
+
+
+def test_aadhaar_source_preview_is_masked_until_audited_reveal(tmp_path):
+    path = tmp_path / "identity.txt"
+    path.write_text("Aadhaar number 2345 6789 0123", encoding="utf-8")
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,status
+            ) VALUES (?,?,?,?,?,?)
+            """,
+            (path.name, path.name, str(path), str(path), f"privacy-{tmp_path}", "processed"),
+        )
+        document_id = cursor.lastrowid
+        conn.execute(
+            """
+            INSERT INTO fields(document_id,field_name,field_value,confidence,validated)
+            VALUES (?,?,?,?,?)
+            """,
+            (document_id, "aadhaar_number", "234567890123", 1.0, 1),
+        )
+    try:
+        client = TestClient(app)
+        headers = {"X-API-Token": "dev-local-token"}
+        detail = client.get(f"/api/documents/{document_id}", headers=headers)
+        masked = client.get(f"/api/documents/{document_id}/preview", headers=headers)
+        revealed = client.get(
+            f"/api/documents/{document_id}/preview?reveal=true",
+            headers=headers,
+        )
+        assert detail.json()["fields"][0]["field_value"] == "XXXX XXXX 0123"
+        assert masked.status_code == revealed.status_code == 200
+        assert masked.content != revealed.content
+        with get_connection() as conn:
+            actions = conn.execute(
+                """
+                SELECT COUNT(*) AS count FROM audit_log
+                WHERE document_id=? AND action='sensitive_document_preview_revealed'
+                """,
+                (document_id,),
+            ).fetchone()["count"]
+        assert actions == 1
+    finally:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM documents WHERE id=?", (document_id,))

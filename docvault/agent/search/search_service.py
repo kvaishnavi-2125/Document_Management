@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from docvault.agent.core.database import get_connection, row_to_dict
+from docvault.agent.core.privacy import mask_sensitive_document_payload
 
 
 def refresh_fts(conn, document_id: int) -> None:
@@ -70,5 +71,5 @@ def search_documents(
             )]
             snippet = conn.execute("SELECT text FROM ocr_text WHERE document_id=? LIMIT 1", (row["id"],)).fetchone()
             item["snippet"] = (snippet["text"][:240] if snippet else "")
-            results.append(item)
+            results.append(mask_sensitive_document_payload(item))
     return {"results": results, "total": len(results), "query": query}

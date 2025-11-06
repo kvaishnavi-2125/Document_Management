@@ -73,9 +73,33 @@ class ApiClient {
     return _decode(response);
   }
 
+  Future<Uint8List> postBytes(String path, Map<String, dynamic> body) async {
+    final response = await http.post(
+      uri(path),
+      headers: {...headers, 'Content-Type': 'application/json'},
+      body: jsonEncode(body),
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      throw Exception(data['detail']?.toString() ??
+          'Request failed: ${response.statusCode}');
+    }
+    return response.bodyBytes;
+  }
+
   Future<Map<String, dynamic>> patchJson(
       String path, Map<String, dynamic> body) async {
     final response = await http.patch(
+      uri(path),
+      headers: {...headers, 'Content-Type': 'application/json'},
+      body: jsonEncode(body),
+    );
+    return _decode(response);
+  }
+
+  Future<Map<String, dynamic>> putJson(
+      String path, Map<String, dynamic> body) async {
+    final response = await http.put(
       uri(path),
       headers: {...headers, 'Content-Type': 'application/json'},
       body: jsonEncode(body),
@@ -170,6 +194,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final tokenController = TextEditingController(text: 'change-me-local-token');
   final searchController = TextEditingController(text: '');
   final questionController = TextEditingController();
+  final driveFolderController = TextEditingController();
 
   bool loading = false;
   String message = 'Connect to DocVault to begin.';
@@ -178,15 +203,20 @@ class _HomeScreenState extends State<HomeScreen> {
   Map<String, dynamic>? categoryData;
   Map<String, dynamic>? expiryData;
   Map<String, dynamic>? assistantData;
+  Map<String, dynamic>? driveData;
+  Map<String, dynamic> emailData = const {};
   List<dynamic> documents = [];
   List<dynamic> reviewItems = [];
   List<dynamic> activityItems = [];
   List<String> folders = [];
   List<dynamic> folderItems = [];
+  List<dynamic> driveSources = [];
   List<dynamic> reminderItems = [];
   int selectedIndex = 0;
   int? selectedDocumentId;
   Map<String, dynamic>? selectedDocument;
+  int? revealedAadhaarDocumentId;
+  String? revealedAadhaar;
   Timer? initialRefreshTimer;
   Timer? refreshTimer;
 
@@ -213,6 +243,7 @@ class _HomeScreenState extends State<HomeScreen> {
     tokenController.dispose();
     searchController.dispose();
     questionController.dispose();
+    driveFolderController.dispose();
     super.dispose();
   }
 
@@ -229,11 +260,15 @@ class _HomeScreenState extends State<HomeScreen> {
       final expiry = await api.getJson('/api/expiry');
       final reminders =
           await api.getJson('/api/reminders', {'status': 'pending'});
+      final drive = await api.getJson('/api/drive/status');
+      final email = await api.getJson('/api/email/config');
       setState(() {
         status = statusData;
         dashboardData = dashboard;
         categoryData = categories;
         expiryData = expiry;
+        driveData = drive;
+        emailData = email;
         reminderItems = reminders['items'] as List<dynamic>? ?? [];
         documents = docsData['documents'] as List<dynamic>? ?? [];
         reviewItems = reviewData['items'] as List<dynamic>? ?? [];
@@ -242,6 +277,7 @@ class _HomeScreenState extends State<HomeScreen> {
             .map((e) => e.toString())
             .toList();
         folderItems = folderData['items'] as List<dynamic>? ?? [];
+        driveSources = drive['sources'] as List<dynamic>? ?? [];
         message = 'Connected. ${documents.length} documents loaded.';
       });
     } catch (error) {
@@ -299,12 +335,312 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  Future<void> connectGoogleDrive() async {
+    await runTask(() async {
+      await api.postJson('/api/drive/connect', {});
+      await refreshAll(silent: true);
+      setMessage('Google Drive connected.');
+    });
+  }
+
+  Future<void> addGoogleDriveFolder() async {
+    final value = driveFolderController.text.trim();
+    if (value.isEmpty) {
+      setMessage('Paste a Google Drive folder URL or folder ID first.');
+      return;
+    }
+    await runTask(() async {
+      await api.postJson('/api/drive/sources', {'folder': value});
+      driveFolderController.clear();
+      await refreshAll(silent: true);
+      setMessage('Google Drive folder approved.');
+    });
+  }
+
+  Future<void> syncGoogleDrive() async {
+    await runTask(() async {
+      final result = await api.postJson('/api/drive/sync', {});
+      await refreshAll(silent: true);
+      setMessage(
+          'Drive sync complete: ${result['downloaded']} downloaded, ${result['duplicates']} duplicates, ${result['failed']} failed.');
+    });
+  }
+
+  Future<void> setDriveSourceStatus(String folderId, String status) async {
+    await runTask(() async {
+      await api.patchJson('/api/drive/sources', {
+        'folder_id': folderId,
+        'status': status,
+      });
+      await refreshAll(silent: true);
+      setMessage(status == 'enabled'
+          ? 'Google Drive source resumed.'
+          : 'Google Drive source paused.');
+    });
+  }
+
+  Future<void> setDriveSourceRecursive(String folderId, bool recursive) async {
+    await runTask(() async {
+      await api.patchJson('/api/drive/sources', {
+        'folder_id': folderId,
+        'recursive': recursive,
+      });
+      await refreshAll(silent: true);
+      setMessage(recursive
+          ? 'Drive subfolders will also be scanned.'
+          : 'Only this Drive folder will be scanned.');
+    });
+  }
+
+  Future<void> setDriveSourceWriteback(String folderId, bool enabled) async {
+    if (enabled) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Allow Google Drive write-back?'),
+          content: const Text(
+            'Automatically organized or approved imported files will be renamed and moved into category folders in Drive. Existing files are not deleted. Reconnect Drive if prompted to grant write access.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Enable write-back'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    await runTask(() async {
+      await api.patchJson('/api/drive/sources', {
+        'folder_id': folderId,
+        'writeback_enabled': enabled,
+      });
+      await refreshAll(silent: true);
+      setMessage(enabled
+          ? 'Drive write-back enabled for this source.'
+          : 'Drive write-back disabled for this source.');
+    });
+  }
+
+  Future<void> configureEmail() async {
+    final settings = emailData;
+    final controllers = <String, TextEditingController>{
+      'smtp_host':
+          TextEditingController(text: settings['smtp_host']?.toString() ?? ''),
+      'smtp_port':
+          TextEditingController(text: '${settings['smtp_port'] ?? 587}'),
+      'smtp_username': TextEditingController(
+          text: settings['smtp_username']?.toString() ?? ''),
+      'smtp_password': TextEditingController(),
+      'sender':
+          TextEditingController(text: settings['sender']?.toString() ?? ''),
+      'imap_host':
+          TextEditingController(text: settings['imap_host']?.toString() ?? ''),
+      'imap_port':
+          TextEditingController(text: '${settings['imap_port'] ?? 993}'),
+      'imap_username': TextEditingController(
+          text: settings['imap_username']?.toString() ?? ''),
+      'imap_password': TextEditingController(),
+      'digest_recipient': TextEditingController(
+          text: settings['digest_recipient']?.toString() ?? ''),
+    };
+    var starttls = settings['starttls'] != false;
+    final save = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Email delivery and intake'),
+          content: SizedBox(
+            width: 520,
+            height: 560,
+            child: ListView(
+              children: [
+                const Text('SMTP delivery (TLS is required)'),
+                textField(controllers['smtp_host']!, 'SMTP host'),
+                const SizedBox(height: 8),
+                textField(controllers['smtp_port']!, 'SMTP port'),
+                const SizedBox(height: 8),
+                textField(controllers['smtp_username']!, 'SMTP username'),
+                const SizedBox(height: 8),
+                textField(controllers['smtp_password']!,
+                    'SMTP password (leave blank to keep current)',
+                    obscure: true),
+                const SizedBox(height: 8),
+                textField(controllers['sender']!, 'Sender email address'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Use SMTP STARTTLS'),
+                  subtitle:
+                      const Text('Turn off only for implicit TLS on port 465.'),
+                  value: starttls,
+                  onChanged: (value) => setDialogState(() => starttls = value),
+                ),
+                const Divider(),
+                const Text('Optional IMAP intake'),
+                textField(controllers['imap_host']!,
+                    'IMAP host (blank disables intake)'),
+                const SizedBox(height: 8),
+                textField(controllers['imap_port']!, 'IMAP port'),
+                const SizedBox(height: 8),
+                textField(controllers['imap_username']!, 'IMAP username'),
+                const SizedBox(height: 8),
+                textField(controllers['imap_password']!,
+                    'IMAP password (leave blank to keep current)',
+                    obscure: true),
+                const SizedBox(height: 8),
+                textField(controllers['digest_recipient']!,
+                    'Weekly digest recipient (optional)'),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Save encrypted settings'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (save == true) {
+      await runTask(() async {
+        final payload = {
+          for (final key in controllers.keys)
+            key: controllers[key]!.text.trim(),
+          'smtp_port': int.tryParse(controllers['smtp_port']!.text) ?? 587,
+          'imap_port': int.tryParse(controllers['imap_port']!.text) ?? 993,
+          'starttls': starttls,
+        };
+        await api.putJson('/api/email/config', payload);
+        emailData = await api.getJson('/api/email/config');
+        if (mounted) setState(() {});
+        setMessage(
+            'Email settings saved using Windows account-bound encryption.');
+      });
+    }
+    for (final controller in controllers.values) {
+      controller.dispose();
+    }
+  }
+
+  Future<void> testEmail() async {
+    await runTask(() async {
+      await api.postJson('/api/email/test', {});
+      setMessage('SMTP connection test succeeded.');
+    });
+  }
+
+  Future<void> syncEmailIntake() async {
+    await runTask(() async {
+      final result = await api.postJson('/api/email/intake/sync', {});
+      await refreshAll(silent: true);
+      setMessage(
+        'Email intake: ${result['attachments']} attachment(s), ${result['failed']} failed.',
+      );
+    });
+  }
+
+  Future<void> addEmailRule() async {
+    final typeResult = await api.getJson('/api/email/types');
+    final types = (typeResult['document_types'] as List<dynamic>)
+        .map((type) => type.toString())
+        .toList();
+    if (types.isEmpty || !mounted) return;
+    final recipient = TextEditingController();
+    var documentType = types.first;
+    final rule = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Add automatic email action'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: documentType,
+                  items: types
+                      .map((type) => DropdownMenuItem(
+                            value: type,
+                            child: Text(type),
+                          ))
+                      .toList(),
+                  onChanged: (value) {
+                    if (value != null) {
+                      setDialogState(() => documentType = value);
+                    }
+                  },
+                  decoration: const InputDecoration(labelText: 'Document type'),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: recipient,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration:
+                      const InputDecoration(labelText: 'Recipient email'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, {
+                'document_type': documentType,
+                'recipient': recipient.text.trim(),
+              }),
+              child: const Text('Enable rule'),
+            ),
+          ],
+        ),
+      ),
+    );
+    recipient.dispose();
+    if (rule == null) return;
+    await runTask(() async {
+      await api.postJson('/api/email/rules', rule);
+      setMessage('Automatic email action saved.');
+    });
+  }
+
+  Future<void> removeDriveSource(String folderId) async {
+    await runTask(() async {
+      await api.deleteJson('/api/drive/sources', {'folder_id': folderId});
+      await refreshAll(silent: true);
+      setMessage('Google Drive source removed.');
+    });
+  }
+
   Future<void> importMultipleDocuments() async {
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: 'Import documents',
       allowMultiple: true,
       type: FileType.custom,
-      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'tif', 'tiff'],
+      allowedExtensions: [
+        'pdf',
+        'jpg',
+        'jpeg',
+        'png',
+        'tif',
+        'tiff',
+        'docx',
+        'html',
+        'htm',
+        'txt',
+      ],
     );
     final paths =
         result?.files.map((file) => file.path).whereType<String>().toList();
@@ -369,7 +705,49 @@ class _HomeScreenState extends State<HomeScreen> {
     if (id == null) return;
     await runTask(() async {
       await api.postJson('/api/documents/$id/print', {});
-      setMessage('Document sent to the default printer.');
+      setMessage('Authenticated print copy sent to the default printer.');
+    });
+  }
+
+  Future<void> scanDocument() async {
+    if (!mounted) return;
+    final locationController = TextEditingController();
+    final location = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Scan a document'),
+        content: TextField(
+          controller: locationController,
+          maxLength: 100,
+          decoration: const InputDecoration(
+            labelText: 'Scanner location (optional)',
+            hintText: 'For example, Main office',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, locationController.text),
+            child: const Text('Scan at 300 DPI'),
+          ),
+        ],
+      ),
+    );
+    final site = location?.trim();
+    locationController.dispose();
+    if (location == null) return;
+    await runTask(() async {
+      final result = await api.postJson('/api/scanner/scan', {
+        'dpi': 300,
+        if (site != null && site.isNotEmpty) 'location': site,
+      });
+      await refreshAll(silent: true);
+      setMessage(
+        'Scanned and classified document ${result['document_id']} at ${result['dpi']} DPI (${result['width_px']}×${result['height_px']} px).',
+      );
     });
   }
 
@@ -398,6 +776,115 @@ class _HomeScreenState extends State<HomeScreen> {
       final bytes = await api.getBytes('/api/export/archive?ids=$id');
       await File(destination).writeAsBytes(bytes, flush: true);
       setMessage('Document archive exported.');
+    });
+  }
+
+  Future<void> mergeDocuments() async {
+    if (documents.length < 2 || !mounted) return;
+    final selected = <int>{if (selectedDocumentId != null) selectedDocumentId!};
+    final ids = await showDialog<List<int>>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Merge documents into a PDF'),
+          content: SizedBox(
+            width: 480,
+            height: 420,
+            child: ListView(
+              children: documents.map((document) {
+                final item = document as Map<String, dynamic>;
+                final id = item['id'] as int;
+                final filename =
+                    item['current_filename']?.toString() ?? 'Document $id';
+                return CheckboxListTile(
+                  value: selected.contains(id),
+                  title: Text(filename),
+                  subtitle: Text(item['document_type']?.toString() ?? 'other'),
+                  onChanged: (checked) => setDialogState(() {
+                    if (checked == true) {
+                      selected.add(id);
+                    } else {
+                      selected.remove(id);
+                    }
+                  }),
+                );
+              }).toList(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: selected.length >= 2
+                  ? () => Navigator.pop(context, selected.toList())
+                  : null,
+              child: const Text('Choose documents'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ids == null || ids.length < 2) return;
+    final destination = await FilePicker.platform.saveFile(
+      dialogTitle: 'Save merged PDF',
+      fileName: 'docvault-merged.pdf',
+    );
+    if (destination == null) return;
+    await runTask(() async {
+      final bytes = await api.postBytes(
+        '/api/documents/merge-pdf',
+        {'ids': ids},
+      );
+      await File(destination).writeAsBytes(bytes, flush: true);
+      setMessage('Merged ${ids.length} documents into a PDF.');
+    });
+  }
+
+  Future<void> dryRunFolder(String folder) async {
+    await runTask(() async {
+      final result = await api.postJson('/api/organize/dry-run', {
+        'folder': folder,
+        'max_files': 50,
+      });
+      if (!mounted) return;
+      final plans = result['plans'] as List<dynamic>? ?? [];
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Dry-run organization preview'),
+          content: SizedBox(
+            width: 560,
+            height: 440,
+            child: plans.isEmpty
+                ? const Center(child: Text('No supported documents found.'))
+                : ListView.builder(
+                    itemCount: plans.length,
+                    itemBuilder: (context, index) {
+                      final plan = plans[index] as Map<String, dynamic>;
+                      final error = plan['error']?.toString();
+                      return ListTile(
+                        dense: true,
+                        title: Text(plan['filename']?.toString() ?? 'Document'),
+                        subtitle: Text(error ??
+                            '${plan['document_type']} · ${plan['decision']} · ${plan['proposed_filename']}\n${plan['proposed_folder']}'),
+                        isThreeLine: error == null,
+                      );
+                    },
+                  ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+      final suffix = result['truncated'] == true ? ' (first 50 shown)' : '';
+      setMessage(
+          'Dry run complete: ${result['count']} file(s) previewed$suffix. No files were changed.');
     });
   }
 
@@ -430,7 +917,18 @@ class _HomeScreenState extends State<HomeScreen> {
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: 'Upload a document',
       type: FileType.custom,
-      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'tif', 'tiff'],
+      allowedExtensions: [
+        'pdf',
+        'jpg',
+        'jpeg',
+        'png',
+        'tif',
+        'tiff',
+        'docx',
+        'html',
+        'htm',
+        'txt',
+      ],
     );
     final path = result?.files.single.path;
     if (path == null) return;
@@ -529,10 +1027,34 @@ class _HomeScreenState extends State<HomeScreen> {
     await runTask(() async {
       final data = await api.getJson('/api/documents/$id');
       setState(() {
+        if (selectedDocumentId != id) {
+          revealedAadhaarDocumentId = null;
+          revealedAadhaar = null;
+        }
         selectedDocumentId = id;
         selectedDocument = data;
       });
     }, showLoader: false);
+  }
+
+  Future<void> revealSelectedAadhaar() async {
+    final id = selectedDocumentId;
+    if (id == null) return;
+    await runTask(() async {
+      final response =
+          await api.postJson('/api/documents/$id/reveal-sensitive', {});
+      setState(() {
+        revealedAadhaarDocumentId = id;
+        revealedAadhaar = response['fields']?['aadhaar_number']?.toString();
+      });
+    }, showLoader: false);
+  }
+
+  void hideSelectedAadhaar() {
+    setState(() {
+      revealedAadhaarDocumentId = null;
+      revealedAadhaar = null;
+    });
   }
 
   Future<void> approveSelected() async {
@@ -816,7 +1338,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final dueReminders = reminderItems.where((item) {
       final reminder = item as Map<String, dynamic>;
       return (reminder['reminder_date']?.toString() ?? '9999-12-31')
-          .compareTo(today) <= 0;
+              .compareTo(today) <=
+          0;
     }).toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -877,6 +1400,12 @@ class _HomeScreenState extends State<HomeScreen> {
                 onPressed: loading ? null : uploadDocument,
                 icon: const Icon(Icons.upload_file_outlined),
                 label: const Text('Upload'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: loading ? null : scanDocument,
+                icon: const Icon(Icons.document_scanner_outlined),
+                label: const Text('Scan'),
               ),
             ],
           ),
@@ -1161,6 +1690,8 @@ class _HomeScreenState extends State<HomeScreen> {
             style: TextStyle(color: Colors.grey[700], fontSize: 13),
           ),
           const SizedBox(height: 18),
+          googleDrivePanel(),
+          const SizedBox(height: 14),
           Expanded(
             child: folderItems.isEmpty && folders.isEmpty
                 ? const Center(child: Text('No folders approved yet.'))
@@ -1263,6 +1794,12 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                             ),
                             const SizedBox(width: 12),
+                            IconButton(
+                              tooltip:
+                                  'Preview organization without changing files',
+                              icon: const Icon(Icons.preview_outlined),
+                              onPressed: () => dryRunFolder(folder),
+                            ),
                             Tooltip(
                               message: 'Include subfolders',
                               child: Switch(
@@ -1293,6 +1830,214 @@ class _HomeScreenState extends State<HomeScreen> {
                     },
                   ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget googleDrivePanel() {
+    final available = driveData?['available'] == true;
+    final configured = driveData?['configured'] == true;
+    final connected = driveData?['connected'] == true;
+    final credentialsPath = driveData?['credentials_path']?.toString() ??
+        'config/google_credentials.json';
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFF),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFDDE6F8)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE0F2FE),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child:
+                    const Icon(Icons.cloud_outlined, color: Color(0xFF0369A1)),
+              ),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Google Drive',
+                        style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w900,
+                            color: Color(0xFF111827))),
+                    SizedBox(height: 3),
+                    Text(
+                        'Approve Drive folders and sync them into the local DocVault pipeline.'),
+                  ],
+                ),
+              ),
+              _miniBadge(
+                  available ? 'Dependencies OK' : 'Install dependencies',
+                  available ? const Color(0xFFDCFCE7) : const Color(0xFFFFE4E6),
+                  available
+                      ? const Color(0xFF166534)
+                      : const Color(0xFFB42318)),
+              const SizedBox(width: 8),
+              _miniBadge(
+                  connected
+                      ? 'Connected'
+                      : configured
+                          ? 'Ready to connect'
+                          : 'Credentials missing',
+                  connected
+                      ? const Color(0xFFDCFCE7)
+                      : configured
+                          ? const Color(0xFFFFF7ED)
+                          : const Color(0xFFFFE4E6),
+                  connected
+                      ? const Color(0xFF166534)
+                      : configured
+                          ? const Color(0xFFC2410C)
+                          : const Color(0xFFB42318)),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (!configured)
+            Text(
+                'Place your Google OAuth desktop client JSON at $credentialsPath.',
+                style: const TextStyle(color: Color(0xFFB45309), fontSize: 12)),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              OutlinedButton.icon(
+                onPressed: loading || !available || !configured
+                    ? null
+                    : connectGoogleDrive,
+                icon: const Icon(Icons.login_rounded),
+                label: const Text('Connect Drive'),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: textField(driveFolderController,
+                    'Paste Google Drive folder URL or folder ID'),
+              ),
+              const SizedBox(width: 10),
+              FilledButton.icon(
+                onPressed: loading || !connected ? null : addGoogleDriveFolder,
+                icon: const Icon(Icons.cloud_upload_outlined),
+                label: const Text('Add Drive Folder'),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                onPressed: loading || !connected ? null : syncGoogleDrive,
+                icon: const Icon(Icons.sync_rounded),
+                label: const Text('Sync'),
+              ),
+            ],
+          ),
+          if (driveSources.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 190,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: driveSources.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 10),
+                itemBuilder: (context, index) {
+                  final source = driveSources[index] as Map<String, dynamic>;
+                  final folderId = source['folder_id']?.toString() ?? '';
+                  final enabled = source['status'] == 'enabled';
+                  return Container(
+                    width: 330,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                  source['name']?.toString() ?? folderId,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w900)),
+                            ),
+                            Switch(
+                              value: enabled,
+                              onChanged: (value) => setDriveSourceStatus(
+                                  folderId, value ? 'enabled' : 'paused'),
+                            ),
+                          ],
+                        ),
+                        Text(folderId,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: Colors.grey[600], fontSize: 11)),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          children: [
+                            _miniBadge(
+                                'Seen ${source['files_seen'] ?? 0}',
+                                const Color(0xFFEFF6FF),
+                                const Color(0xFF1D4ED8)),
+                            _miniBadge(
+                                'Downloaded ${source['files_downloaded'] ?? 0}',
+                                const Color(0xFFF5F3FF),
+                                const Color(0xFF6D28D9)),
+                            _miniBadge(
+                                'Dup ${source['duplicate_skipped'] ?? 0}',
+                                const Color(0xFFFFF7ED),
+                                const Color(0xFFC2410C)),
+                          ],
+                        ),
+                        const Spacer(),
+                        Row(
+                          children: [
+                            const Text('Subfolders',
+                                style: TextStyle(fontSize: 12)),
+                            Switch(
+                              value: source['recursive'] == true ||
+                                  source['recursive'] == 1,
+                              onChanged: (value) =>
+                                  setDriveSourceRecursive(folderId, value),
+                            ),
+                            const Spacer(),
+                            IconButton(
+                              tooltip: 'Remove Drive source',
+                              icon: const Icon(Icons.delete_outline_rounded),
+                              onPressed: () => removeDriveSource(folderId),
+                            ),
+                          ],
+                        ),
+                        Row(
+                          children: [
+                            const Text('Write changes to Drive',
+                                style: TextStyle(fontSize: 12)),
+                            Switch(
+                              value: source['writeback_enabled'] == true ||
+                                  source['writeback_enabled'] == 1,
+                              onChanged: (value) =>
+                                  setDriveSourceWriteback(folderId, value),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1511,9 +2256,47 @@ class _HomeScreenState extends State<HomeScreen> {
                 _settingsTile('Authentication', 'Token based local access'),
                 _settingsTile(
                     'Processing', 'Local OCR, classification, review queue'),
-                _settingsTile('Privacy', 'Documents remain on this computer'),
+                _settingsTile('Privacy',
+                    'Documents and credentials encrypted with Windows DPAPI'),
                 _settingsTile(
                     'Auto refresh', 'Every 6 seconds while connected'),
+                const Divider(),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Email delivery and intake'),
+                  subtitle: Text(emailData['configured'] == true
+                      ? 'Configured · IMAP ${emailData['imap_enabled'] == true ? 'enabled' : 'disabled'}'
+                      : 'Not configured'),
+                  trailing: OutlinedButton(
+                    onPressed: configureEmail,
+                    child: const Text('Configure'),
+                  ),
+                ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed:
+                          emailData['configured'] == true ? testEmail : null,
+                      icon: const Icon(Icons.wifi_tethering_outlined),
+                      label: const Text('Test SMTP'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: emailData['imap_enabled'] == true
+                          ? syncEmailIntake
+                          : null,
+                      icon: const Icon(Icons.move_to_inbox_outlined),
+                      label: const Text('Sync email intake'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed:
+                          emailData['configured'] == true ? addEmailRule : null,
+                      icon: const Icon(Icons.rule_outlined),
+                      label: const Text('Add auto-email rule'),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -1855,7 +2638,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 border: Border.all(color: const Color(0xFFE2E8F0)),
               ),
               child: Image.network(
-                api.uri('/api/documents/${doc['id']}/preview').toString(),
+                api.uri(
+                  '/api/documents/${doc['id']}/preview',
+                  {
+                    'reveal': revealedAadhaarDocumentId == doc['id']
+                        ? 'true'
+                        : 'false',
+                  },
+                ).toString(),
                 headers: api.headers,
                 fit: BoxFit.contain,
                 loadingBuilder: (context, child, progress) => progress == null
@@ -1908,6 +2698,29 @@ class _HomeScreenState extends State<HomeScreen> {
                   );
                 }).toList(),
               ),
+            if (doc['contains_aadhaar'] == true ||
+                fields.any((field) =>
+                    (field as Map<String, dynamic>)['field_name'] ==
+                    'aadhaar_number')) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: revealedAadhaarDocumentId == doc['id']
+                    ? hideSelectedAadhaar
+                    : revealSelectedAadhaar,
+                icon: Icon(revealedAadhaarDocumentId == doc['id']
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined),
+                label: Text(revealedAadhaarDocumentId == doc['id']
+                    ? 'Hide Aadhaar and source preview'
+                    : 'Reveal Aadhaar and source preview'),
+              ),
+              if (revealedAadhaarDocumentId == doc['id'] &&
+                  revealedAadhaar != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: SelectableText('Aadhaar: $revealedAadhaar'),
+                ),
+            ],
             const SizedBox(height: 18),
             Row(
               children: [
@@ -1958,6 +2771,11 @@ class _HomeScreenState extends State<HomeScreen> {
                   onPressed: printSelected,
                   icon: const Icon(Icons.print_outlined),
                   label: const Text('Print'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: mergeDocuments,
+                  icon: const Icon(Icons.picture_as_pdf_outlined),
+                  label: const Text('Merge to PDF'),
                 ),
               ],
             ),

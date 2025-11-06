@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from itertools import islice
 import json
 import re
 import tempfile
@@ -8,16 +9,22 @@ import urllib.error
 import urllib.request
 import zipfile
 from datetime import date, timedelta
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
 
+import fitz
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from docvault.agent.core.config import get_settings
 from docvault.agent.core.database import get_connection, row_to_dict
+from docvault.agent.core.protection import read_file_bytes
+from docvault.agent.core.watched_folders import load_watched_folder_records
+from docvault.agent.pipeline.dry_run import preview_organization
+from docvault.agent.pipeline.preprocess import SUPPORTED_EXTENSIONS
 from docvault.agent.search.search_service import search_documents
 
 from .auth import require_token
@@ -37,6 +44,15 @@ class ReminderStatusPayload(BaseModel):
 
 class QuestionPayload(BaseModel):
     question: str = Field(min_length=2, max_length=500)
+
+
+class DryRunPayload(BaseModel):
+    folder: str = Field(min_length=1, max_length=4096)
+    max_files: int = Field(default=50, ge=1, le=100)
+
+
+class MergePdfPayload(BaseModel):
+    ids: list[int] = Field(min_length=2, max_length=50)
 
 
 def _csv_cell(value: Any) -> str:
@@ -218,6 +234,139 @@ def ask_local_documents(payload: QuestionPayload):
     }
 
 
+@router.post("/organize/dry-run")
+def dry_run_organization(payload: DryRunPayload):
+    folder = Path(payload.folder).resolve()
+    approved = next(
+        (
+            item
+            for item in load_watched_folder_records()
+            if Path(str(item.get("path", ""))).resolve() == folder
+            and item.get("status") != "removed"
+        ),
+        None,
+    )
+    if approved is None:
+        raise HTTPException(400, "Dry-run is available only for an approved folder")
+    if not folder.is_dir():
+        raise HTTPException(400, "The approved folder is no longer available")
+    candidates = (
+        folder.rglob("*")
+        if bool(approved.get("recursive"))
+        else folder.iterdir()
+    )
+    paths = list(
+        islice(
+            (
+                path
+                for path in candidates
+                if not path.is_symlink()
+                and path.is_file()
+                and path.suffix.lower() in SUPPORTED_EXTENSIONS
+                and folder in path.resolve().parents
+            ),
+            payload.max_files + 1,
+        )
+    )
+    truncated = len(paths) > payload.max_files
+    plans = []
+    for path in paths[: payload.max_files]:
+        try:
+            plans.append(preview_organization(path))
+        except Exception as exc:
+            plans.append({"filename": path.name, "error": str(exc)})
+    return {
+        "dry_run": True,
+        "folder": str(folder),
+        "count": len(plans),
+        "truncated": truncated,
+        "plans": plans,
+    }
+
+
+@router.post("/documents/merge-pdf")
+def merge_documents_to_pdf(payload: MergePdfPayload):
+    if len(set(payload.ids)) != len(payload.ids):
+        raise HTTPException(400, "Document IDs must be unique")
+    placeholders = ",".join("?" for _ in payload.ids)
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id,current_path,current_filename
+            FROM documents WHERE id IN ({placeholders})
+            """,
+            payload.ids,
+        ).fetchall()
+    by_id = {int(row["id"]): row for row in rows}
+    missing = [document_id for document_id in payload.ids if document_id not in by_id]
+    if missing:
+        raise HTTPException(404, f"Documents not found: {', '.join(map(str, missing))}")
+
+    merged = fitz.open()
+    total_bytes = 0
+    try:
+        for document_id in payload.ids:
+            row = by_id[document_id]
+            path = Path(row["current_path"])
+            if not path.is_file():
+                raise HTTPException(404, f"Document file missing for id {document_id}")
+            total_bytes += path.stat().st_size
+            if total_bytes > 200 * 1024 * 1024:
+                raise HTTPException(413, "Merged PDF input is limited to 200 MiB")
+            extension = path.suffix.lower()
+            content = read_file_bytes(path)
+            if extension == ".pdf":
+                try:
+                    with fitz.open(stream=content, filetype="pdf") as source:
+                        if merged.page_count + source.page_count > 500:
+                            raise HTTPException(413, "Merged PDF is limited to 500 pages")
+                        merged.insert_pdf(source)
+                except (fitz.FileDataError, ValueError, OSError) as exc:
+                    raise HTTPException(
+                        422,
+                        f"Could not read PDF document {row['current_filename']}",
+                    ) from exc
+            elif extension in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}:
+                try:
+                    with Image.open(BytesIO(content)) as image:
+                        image = ImageOps.exif_transpose(image).convert("RGB")
+                        if image.width * image.height > 40_000_000:
+                            raise HTTPException(413, "An image exceeds the 40-megapixel limit")
+                        page = merged.new_page(width=image.width, height=image.height)
+                        page.insert_image(page.rect, stream=_image_to_png(image))
+                except Image.DecompressionBombError as exc:
+                    raise HTTPException(413, "An image exceeds the safe pixel limit") from exc
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(
+                        422,
+                        f"Could not read image document {row['current_filename']}",
+                    ) from exc
+            else:
+                raise HTTPException(
+                    415,
+                    f"Cannot merge {row['current_filename']}; only PDF and image files are supported",
+                )
+        if not merged.page_count:
+            raise HTTPException(400, "No pages were available to merge")
+        output = merged.tobytes(garbage=4, deflate=True)
+    finally:
+        merged.close()
+    return Response(
+        content=output,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="docvault-merged.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _image_to_png(image: Image.Image) -> bytes:
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
 @router.get("/export/documents.csv")
 def export_metadata_csv():
     columns = (
@@ -280,7 +429,7 @@ def export_document_archive(ids: list[int] = Query(default=[])):
             if total_bytes > 500 * 1024 * 1024:
                 raise HTTPException(413, "An archive cannot exceed 500 MiB")
             archive_name = f"documents/{row['id']}_{Path(row['current_filename']).name}"
-            bundle.write(path, archive_name)
+            bundle.writestr(archive_name, read_file_bytes(path))
             manifest.append(
                 {"document_id": row["id"], "filename": Path(row["current_filename"]).name, "sha256": row["sha256"]}
             )

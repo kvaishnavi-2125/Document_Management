@@ -11,6 +11,7 @@ class ScanResult:
     dpi: int
     width_px: int
     height_px: int
+    dpi_y: int | None = None
 
 
 class ScannerAdapter(ABC):
