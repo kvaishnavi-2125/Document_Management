@@ -1,0 +1,12 @@
+SYNTHETIC / SAMPLE / NOT VALID
+Secondary School Certificate SSC Statement of Marks
+Student Name: Riya Sharma
+Roll No: SSC12345
+Examination: SSC
+English 91
+Maths 95
+Science 93
+Total: 465
+Percentage: 93.00
+Result: Pass
+Year: 2025

@@ -1,0 +1,6 @@
+SYNTHETIC / SAMPLE / NOT VALID
+Tax Invoice
+Vendor: Sample Stationers
+Invoice No: INV-2026-001
+Date: 01/09/2026
+Total Amount: INR 1450.00

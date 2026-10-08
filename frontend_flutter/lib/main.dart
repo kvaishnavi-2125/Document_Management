@@ -1,0 +1,2034 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+
+void main() {
+  runApp(const DocVaultApp());
+}
+
+class DocVaultApp extends StatelessWidget {
+  const DocVaultApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'DocVault',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF4F46E5),
+          brightness: Brightness.light,
+        ),
+        useMaterial3: true,
+        scaffoldBackgroundColor: const Color(0xFFF5F7FF),
+        fontFamily: 'Segoe UI',
+        cardTheme: const CardThemeData(
+          elevation: 0,
+          margin: EdgeInsets.zero,
+        ),
+      ),
+      home: const HomeScreen(),
+    );
+  }
+}
+
+class ApiClient {
+  ApiClient({required this.baseUrl, required this.token});
+
+  final String baseUrl;
+  final String token;
+
+  Map<String, String> get headers => {'X-API-Token': token};
+
+  Uri uri(String path, [Map<String, String?> query = const {}]) {
+    final cleanBase = baseUrl.endsWith('/')
+        ? baseUrl.substring(0, baseUrl.length - 1)
+        : baseUrl;
+    return Uri.parse('$cleanBase$path').replace(
+      queryParameters:
+          query.map((key, value) => MapEntry(key, value ?? '')).isEmpty
+              ? null
+              : query.map((key, value) => MapEntry(key, value ?? '')),
+    );
+  }
+
+  Future<Map<String, dynamic>> getJson(String path,
+      [Map<String, String?> query = const {}]) async {
+    final response = await http.get(uri(path, query), headers: headers);
+    return _decode(response);
+  }
+
+  Future<Map<String, dynamic>> postJson(
+      String path, Map<String, dynamic> body) async {
+    final response = await http.post(
+      uri(path),
+      headers: {...headers, 'Content-Type': 'application/json'},
+      body: jsonEncode(body),
+    );
+    return _decode(response);
+  }
+
+  Future<Map<String, dynamic>> patchJson(
+      String path, Map<String, dynamic> body) async {
+    final response = await http.patch(
+      uri(path),
+      headers: {...headers, 'Content-Type': 'application/json'},
+      body: jsonEncode(body),
+    );
+    return _decode(response);
+  }
+
+  Future<Map<String, dynamic>> deleteJson(
+      String path, Map<String, dynamic> body) async {
+    final request = http.Request('DELETE', uri(path))
+      ..headers.addAll({...headers, 'Content-Type': 'application/json'})
+      ..body = jsonEncode(body);
+    final streamed = await request.send();
+    final response = await http.Response.fromStream(streamed);
+    return _decode(response);
+  }
+
+  Future<Map<String, dynamic>> uploadFile(String filePath) async {
+    final request = http.MultipartRequest('POST', uri('/api/documents/upload'));
+    request.headers.addAll(headers);
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed = await request.send();
+    final response = await http.Response.fromStream(streamed);
+    return _decode(response);
+  }
+
+  Future<Map<String, dynamic>> importFiles(
+      List<String> paths, String mode) async {
+    final request = http.MultipartRequest('POST', uri('/api/documents/import'));
+    request.headers.addAll(headers);
+    request.fields['mode'] = mode;
+    for (final path in paths) {
+      request.files.add(await http.MultipartFile.fromPath('files', path));
+    }
+    final streamed = await request.send();
+    return _decode(await http.Response.fromStream(streamed));
+  }
+
+  Future<Map<String, dynamic>> processInbox() async {
+    final response =
+        await http.post(uri('/api/documents/process-inbox'), headers: headers);
+    return _decode(response);
+  }
+
+  Future<Uint8List> getBytes(String path) async {
+    final response = await http.get(uri(path), headers: headers);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      throw Exception(data['detail']?.toString() ??
+          'Request failed: ${response.statusCode}');
+    }
+    return response.bodyBytes;
+  }
+
+  Future<Uint8List> previewFile(String filePath) async {
+    final request =
+        http.MultipartRequest('POST', uri('/api/documents/preview'));
+    request.headers.addAll(headers);
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed = await request.send();
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      throw Exception(
+          data['detail']?.toString() ?? 'Could not preview document');
+    }
+    return response.bodyBytes;
+  }
+
+  Map<String, dynamic> _decode(http.Response response) {
+    final data = response.body.isEmpty
+        ? <String, dynamic>{}
+        : jsonDecode(response.body) as Map<String, dynamic>;
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(data['detail']?.toString() ??
+          'Request failed: ${response.statusCode}');
+    }
+    return data;
+  }
+}
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final baseUrlController =
+      TextEditingController(text: 'http://127.0.0.1:8000');
+  final tokenController = TextEditingController(text: 'change-me-local-token');
+  final searchController = TextEditingController(text: '');
+  final questionController = TextEditingController();
+
+  bool loading = false;
+  String message = 'Connect to DocVault to begin.';
+  Map<String, dynamic>? status;
+  Map<String, dynamic>? dashboardData;
+  Map<String, dynamic>? categoryData;
+  Map<String, dynamic>? expiryData;
+  Map<String, dynamic>? assistantData;
+  List<dynamic> documents = [];
+  List<dynamic> reviewItems = [];
+  List<dynamic> activityItems = [];
+  List<String> folders = [];
+  List<dynamic> folderItems = [];
+  List<dynamic> reminderItems = [];
+  int selectedIndex = 0;
+  int? selectedDocumentId;
+  Map<String, dynamic>? selectedDocument;
+  Timer? initialRefreshTimer;
+  Timer? refreshTimer;
+
+  ApiClient get api => ApiClient(
+      baseUrl: baseUrlController.text.trim(),
+      token: tokenController.text.trim());
+
+  @override
+  void initState() {
+    super.initState();
+    initialRefreshTimer = Timer(const Duration(milliseconds: 500), () {
+      if (mounted) refreshAll();
+    });
+    refreshTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+      if (status != null) refreshAll(silent: true);
+    });
+  }
+
+  @override
+  void dispose() {
+    initialRefreshTimer?.cancel();
+    refreshTimer?.cancel();
+    baseUrlController.dispose();
+    tokenController.dispose();
+    searchController.dispose();
+    questionController.dispose();
+    super.dispose();
+  }
+
+  Future<void> refreshAll({bool silent = false}) async {
+    if (!silent) setState(() => loading = true);
+    try {
+      final statusData = await api.getJson('/api/status');
+      final docsData = await api.getJson('/api/documents');
+      final reviewData = await api.getJson('/api/review');
+      final folderData = await api.getJson('/api/watch/folders');
+      final dashboard = await api.getJson('/api/dashboard');
+      final categories = await api.getJson('/api/categories');
+      final activity = await api.getJson('/api/activity');
+      final expiry = await api.getJson('/api/expiry');
+      final reminders =
+          await api.getJson('/api/reminders', {'status': 'pending'});
+      setState(() {
+        status = statusData;
+        dashboardData = dashboard;
+        categoryData = categories;
+        expiryData = expiry;
+        reminderItems = reminders['items'] as List<dynamic>? ?? [];
+        documents = docsData['documents'] as List<dynamic>? ?? [];
+        reviewItems = reviewData['items'] as List<dynamic>? ?? [];
+        activityItems = activity['items'] as List<dynamic>? ?? [];
+        folders = (folderData['folders'] as List<dynamic>? ?? [])
+            .map((e) => e.toString())
+            .toList();
+        folderItems = folderData['items'] as List<dynamic>? ?? [];
+        message = 'Connected. ${documents.length} documents loaded.';
+      });
+    } catch (error) {
+      setState(() {
+        status = null;
+        message =
+            'Backend is not connected. Start DocVault from the project root with: python run.py';
+      });
+    } finally {
+      if (!silent) setState(() => loading = false);
+    }
+  }
+
+  Future<void> pickFolder() async {
+    final selected = await FilePicker.platform
+        .getDirectoryPath(dialogTitle: 'Choose a folder DocVault may watch');
+    if (selected == null) return;
+    await runTask(() async {
+      await api.postJson('/api/watch/folders', {'path': selected});
+      await refreshAll(silent: true);
+      setMessage(
+          'Folder approved. Restart monitoring if the backend was already running.');
+    });
+  }
+
+  Future<void> removeFolder(String path) async {
+    await runTask(() async {
+      await api.deleteJson('/api/watch/folders', {'path': path});
+      await refreshAll(silent: true);
+      setMessage('Folder removed.');
+    });
+  }
+
+  Future<void> setFolderStatus(String path, String status) async {
+    await runTask(() async {
+      await api
+          .patchJson('/api/watch/folders', {'path': path, 'status': status});
+      await refreshAll(silent: true);
+      setMessage(status == 'enabled'
+          ? 'Folder monitoring resumed.'
+          : 'Folder monitoring paused.');
+    });
+  }
+
+  Future<void> setFolderRecursive(String path, bool recursive) async {
+    await runTask(() async {
+      await api.patchJson('/api/watch/folders', {
+        'path': path,
+        'recursive': recursive,
+      });
+      await refreshAll(silent: true);
+      setMessage(recursive
+          ? 'Subfolders will also be monitored.'
+          : 'Only this folder will be monitored.');
+    });
+  }
+
+  Future<void> importMultipleDocuments() async {
+    final result = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Import documents',
+      allowMultiple: true,
+      type: FileType.custom,
+      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'tif', 'tiff'],
+    );
+    final paths =
+        result?.files.map((file) => file.path).whereType<String>().toList();
+    if (paths == null || paths.isEmpty || !mounted) return;
+    final mode = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Import documents'),
+        content: Text(
+            '${paths.length} file(s) selected. Each file is limited to 50 MiB and the whole batch to 100 MiB.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          OutlinedButton(
+              onPressed: () => Navigator.pop(context, 'inbox'),
+              child: const Text('Save to inbox')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, 'process'),
+              child: const Text('Process now')),
+        ],
+      ),
+    );
+    if (mode == null) return;
+    await runTask(() async {
+      final outcome = await api.importFiles(paths, mode);
+      await refreshAll(silent: true);
+      setMessage(mode == 'process'
+          ? 'Import complete: ${outcome['imported']} processed, ${outcome['failed']} failed.'
+          : 'Saved ${outcome['imported']} file(s) to the inbox. Use Process inbox when ready.');
+    });
+  }
+
+  Future<void> processInbox() async {
+    await runTask(() async {
+      final result = await api.processInbox();
+      await refreshAll(silent: true);
+      setMessage(
+          'Inbox processing complete: ${result['processed']} processed, ${result['failed']} failed.');
+    });
+  }
+
+  Future<void> downloadSelected() async {
+    final id = selectedDocumentId;
+    if (id == null || selectedDocument == null) return;
+    final filename =
+        selectedDocument!['current_filename']?.toString() ?? 'document';
+    final destination = await FilePicker.platform.saveFile(
+      dialogTitle: 'Save document copy',
+      fileName: filename,
+    );
+    if (destination == null) return;
+    await runTask(() async {
+      final bytes = await api.getBytes('/api/documents/$id/download');
+      await File(destination).writeAsBytes(bytes, flush: true);
+      setMessage('Document copy saved.');
+    });
+  }
+
+  Future<void> printSelected() async {
+    final id = selectedDocumentId;
+    if (id == null) return;
+    await runTask(() async {
+      await api.postJson('/api/documents/$id/print', {});
+      setMessage('Document sent to the default printer.');
+    });
+  }
+
+  Future<void> exportMetadata() async {
+    final destination = await FilePicker.platform.saveFile(
+      dialogTitle: 'Export document metadata',
+      fileName: 'docvault-metadata.csv',
+    );
+    if (destination == null) return;
+    await runTask(() async {
+      final bytes = await api.getBytes('/api/export/documents.csv');
+      await File(destination).writeAsBytes(bytes, flush: true);
+      setMessage('Metadata CSV exported.');
+    });
+  }
+
+  Future<void> exportSelectedArchive() async {
+    final id = selectedDocumentId;
+    if (id == null) return;
+    final destination = await FilePicker.platform.saveFile(
+      dialogTitle: 'Export selected document',
+      fileName: 'docvault-document-$id.zip',
+    );
+    if (destination == null) return;
+    await runTask(() async {
+      final bytes = await api.getBytes('/api/export/archive?ids=$id');
+      await File(destination).writeAsBytes(bytes, flush: true);
+      setMessage('Document archive exported.');
+    });
+  }
+
+  Future<void> createExpiryReminders() async {
+    await runTask(() async {
+      final result = await api.postJson('/api/expiry/reminders', {});
+      await refreshAll(silent: true);
+      setMessage('${result['created']} expiry reminder(s) created.');
+    });
+  }
+
+  Future<void> updateReminder(int id, String status) async {
+    await runTask(() async {
+      await api.patchJson('/api/reminders/$id', {'status': status});
+      await refreshAll(silent: true);
+      setMessage('Reminder $status.');
+    });
+  }
+
+  Future<void> askDocuments() async {
+    await runTask(() async {
+      final response = await api.postJson('/api/ask', {
+        'question': questionController.text.trim(),
+      });
+      setState(() => assistantData = response);
+    });
+  }
+
+  Future<void> uploadDocument() async {
+    final result = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Upload a document',
+      type: FileType.custom,
+      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'tif', 'tiff'],
+    );
+    final path = result?.files.single.path;
+    if (path == null) return;
+    if (!mounted) return;
+    final filename = File(path).uri.pathSegments.last;
+    final previewFuture = api.previewFile(path);
+    final shouldUpload = await showDialog<bool>(
+      context: context,
+      builder: (context) => FutureBuilder<Uint8List>(
+        future: previewFuture,
+        builder: (context, snapshot) => AlertDialog(
+          title: const Text('Preview document'),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Preview'),
+                const SizedBox(height: 8),
+                Container(
+                  height: 220,
+                  width: double.infinity,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: switch (snapshot.connectionState) {
+                    ConnectionState.waiting =>
+                      const CircularProgressIndicator(),
+                    _ when snapshot.hasError => Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text(
+                          'Preview unavailable: ${snapshot.error}',
+                          style: const TextStyle(color: Color(0xFFB42318)),
+                        ),
+                      ),
+                    _ when snapshot.hasData => Image.memory(
+                        snapshot.data!,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => const Text(
+                            'Could not display the document preview.'),
+                      ),
+                    _ => const Text('No preview available.'),
+                  },
+                ),
+                const SizedBox(height: 14),
+                const Text('Filename',
+                    style: TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 4),
+                Text(filename),
+                const SizedBox(height: 8),
+                const Text(
+                  'DocVault will identify the document category after upload.',
+                  style: TextStyle(color: Color(0xFF64748B), fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed:
+                  snapshot.hasData ? () => Navigator.pop(context, true) : null,
+              child: const Text('Save & Process'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (shouldUpload != true) return;
+    await runTask(() async {
+      await api.uploadFile(path);
+      await refreshAll(silent: true);
+      setMessage('Document uploaded and processed.');
+    });
+  }
+
+  Future<void> search() async {
+    await runTask(() async {
+      final data =
+          await api.getJson('/api/search', {'q': searchController.text.trim()});
+      setState(() {
+        documents = data['results'] as List<dynamic>? ?? [];
+        message = '${documents.length} search results.';
+      });
+    });
+  }
+
+  Future<void> selectDocument(int id) async {
+    await runTask(() async {
+      final data = await api.getJson('/api/documents/$id');
+      setState(() {
+        selectedDocumentId = id;
+        selectedDocument = data;
+      });
+    }, showLoader: false);
+  }
+
+  Future<void> approveSelected() async {
+    final id = selectedDocumentId;
+    if (id == null) return;
+    await runTask(() async {
+      await api.postJson('/api/review/$id/approve', {});
+      await refreshAll(silent: true);
+      await selectDocument(id);
+      setMessage('Document approved.');
+    });
+  }
+
+  Future<void> reprocessSelected() async {
+    final id = selectedDocumentId;
+    if (id == null) return;
+    await runTask(() async {
+      await api.postJson('/api/documents/$id/reprocess', {});
+      await refreshAll(silent: true);
+      await selectDocument(id);
+      setMessage('Document reprocessed.');
+    });
+  }
+
+  Future<void> runTask(Future<void> Function() task,
+      {bool showLoader = true}) async {
+    if (showLoader) setState(() => loading = true);
+    try {
+      await task();
+    } catch (error) {
+      setMessage(error.toString());
+    } finally {
+      if (showLoader) setState(() => loading = false);
+    }
+  }
+
+  void setMessage(String value) {
+    setState(() => message = value);
+  }
+
+  Future<void> showConnectionSettings() async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Connect to DocVault'),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                  'These settings connect the app to your local document service.'),
+              const SizedBox(height: 18),
+              textField(baseUrlController, 'Backend URL'),
+              const SizedBox(height: 12),
+              textField(tokenController, 'API token', obscure: true),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: loading
+                ? null
+                : () {
+                    Navigator.pop(context);
+                    refreshAll();
+                  },
+            child: const Text('Connect'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _navigationItem(String label, IconData icon, int page) {
+    final selected =
+        page == 9 ? ![0, 1, 4].contains(selectedIndex) : selectedIndex == page;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+      child: Material(
+        color: Colors.transparent,
+        child: ListTile(
+          selected: selected,
+          selectedColor: const Color(0xFF4338CA),
+          selectedTileColor: const Color(0xFFEEF2FF),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          leading: Icon(icon, size: 21),
+          title: Text(label,
+              style:
+                  const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          onTap: () => setState(() => selectedIndex = page),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFFF7F8FC),
+      body: SafeArea(
+        child: Row(
+          children: [
+            Container(
+              width: 210,
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                border: Border(right: BorderSide(color: Color(0xFFE8EAF1))),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(22, 23, 18, 24),
+                    child: Row(
+                      children: [
+                        Icon(Icons.shield_outlined,
+                            color: Color(0xFF4F46E5), size: 27),
+                        SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'DocVault',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 19, fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 22),
+                    child: Text('WORKSPACE',
+                        style: TextStyle(
+                            fontSize: 10,
+                            letterSpacing: 1.2,
+                            color: Colors.grey[500],
+                            fontWeight: FontWeight.w800)),
+                  ),
+                  const SizedBox(height: 8),
+                  _navigationItem('Home', Icons.home_outlined, 0),
+                  _navigationItem('Documents', Icons.description_outlined, 1),
+                  _navigationItem('Review', Icons.fact_check_outlined, 4),
+                  _navigationItem('More tools', Icons.grid_view_rounded, 9),
+                  const Spacer(),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.circle,
+                          size: 9,
+                          color: status == null
+                              ? const Color(0xFF94A3B8)
+                              : const Color(0xFF16A34A),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            status == null
+                                ? 'Not connected'
+                                : 'Connected locally',
+                            style: TextStyle(
+                                fontSize: 12, color: Colors.grey[700]),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Column(
+                children: [
+                  header(),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(26, 22, 26, 22),
+                      child: IndexedStack(
+                        index: selectedIndex,
+                        children: [
+                          dashboardPage(),
+                          documentsPage(),
+                          categoriesPage(),
+                          foldersPage(),
+                          reviewPage(),
+                          searchPage(),
+                          expiryPage(),
+                          activityPage(),
+                          settingsPage(),
+                          morePage(),
+                          remindersPage(),
+                          assistantPage(),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget header() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 13),
+      decoration: const BoxDecoration(
+          color: Colors.white,
+          border: Border(bottom: BorderSide(color: Color(0xFFE8EAF1)))),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(_pageTitle,
+                    style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF111827))),
+                const SizedBox(height: 2),
+                Text('Your private document workspace',
+                    style: TextStyle(color: Colors.grey[600], fontSize: 12)),
+              ],
+            ),
+          ),
+          TextButton.icon(
+            onPressed: showConnectionSettings,
+            icon: Icon(
+                status == null
+                    ? Icons.link_rounded
+                    : Icons.check_circle_outline,
+                size: 18),
+            label: Text(status == null ? 'Connect' : 'Connected'),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            tooltip: 'Refresh',
+            onPressed: loading ? null : refreshAll,
+            icon: const Icon(Icons.refresh_rounded),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String get _pageTitle => switch (selectedIndex) {
+        0 => 'Home',
+        1 => 'Documents',
+        2 => 'Categories',
+        3 => 'Watched folders',
+        4 => 'Review documents',
+        5 => 'Search',
+        6 => 'Expiry tracking',
+        7 => 'Activity',
+        8 => 'Settings',
+        10 => 'Reminders',
+        11 => 'Ask your documents',
+        _ => 'More tools',
+      };
+
+  Widget dashboardPage() {
+    final data = dashboardData ?? {};
+    final recentDocs = data['recent_documents'] as List<dynamic>? ??
+        documents.take(6).toList();
+    final totalDocuments =
+        data['documents'] ?? status?['documents'] ?? documents.length;
+    final reviewCount =
+        data['review'] ?? status?['review_items'] ?? reviewItems.length;
+    final today = DateTime.now().toIso8601String().substring(0, 10);
+    final dueReminders = reminderItems.where((item) {
+      final reminder = item as Map<String, dynamic>;
+      return (reminder['reminder_date']?.toString() ?? '9999-12-31')
+          .compareTo(today) <= 0;
+    }).toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (dueReminders.isNotEmpty) ...[
+          Material(
+            color: const Color(0xFFFFF7ED),
+            borderRadius: BorderRadius.circular(14),
+            child: ListTile(
+              leading: const Icon(Icons.notifications_active_outlined,
+                  color: Color(0xFFC2410C)),
+              title: Text('${dueReminders.length} reminder(s) need attention'),
+              subtitle: Text(
+                  (dueReminders.first as Map<String, dynamic>)['message']
+                          ?.toString() ??
+                      'Open reminders to review due items.'),
+              trailing: TextButton(
+                onPressed: () => setState(() => selectedIndex = 10),
+                child: const Text('Review'),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
+          decoration: BoxDecoration(
+            color: const Color(0xFFEEF2FF),
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Your documents, in order.',
+                        style: TextStyle(
+                            fontSize: 23,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF1E1B4B))),
+                    SizedBox(height: 5),
+                    Text(
+                        'Add a folder to sort documents automatically, or upload one to get started.',
+                        style: TextStyle(color: Color(0xFF4B5563))),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 18),
+              FilledButton.icon(
+                onPressed: loading ? null : pickFolder,
+                icon: const Icon(Icons.create_new_folder_outlined),
+                label: const Text('Choose a folder'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: loading ? null : uploadDocument,
+                icon: const Icon(Icons.upload_file_outlined),
+                label: const Text('Upload'),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            _summaryCount(
+                '$totalDocuments', 'documents', Icons.description_outlined),
+            const SizedBox(width: 20),
+            _summaryCount(
+                '$reviewCount', 'to review', Icons.fact_check_outlined),
+            const Spacer(),
+            if (folders.isNotEmpty)
+              Flexible(
+                child: Text(
+                  'Watching ${folders.length} ${folders.length == 1 ? 'folder' : 'folders'}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Expanded(
+          child: _simplePanel(
+            title: 'Recent documents',
+            child: recentDocs.isEmpty
+                ? _gettingStarted()
+                : documentTable(recentDocs),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _summaryCount(String value, String label, IconData icon) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 17, color: const Color(0xFF6366F1)),
+        const SizedBox(width: 7),
+        Text(value,
+            style: const TextStyle(
+                fontWeight: FontWeight.w800, color: Color(0xFF111827))),
+        const SizedBox(width: 4),
+        Text(label, style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+      ],
+    );
+  }
+
+  Widget _gettingStarted() {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: const BoxDecoration(
+                  color: Color(0xFFEEF2FF), shape: BoxShape.circle),
+              child: const Icon(Icons.folder_open_outlined,
+                  size: 32, color: Color(0xFF4F46E5)),
+            ),
+            const SizedBox(height: 14),
+            const Text('Start with a folder or a document',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 8),
+            Text(
+              'Choose a local folder to watch for new documents, or upload a file. DocVault keeps your files on this computer.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.grey[600], height: 1.5),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget morePage() {
+    final tools = [
+      (
+        'Watched folders',
+        'Choose where DocVault looks for documents',
+        Icons.folder_open_outlined,
+        3
+      ),
+      (
+        'Search',
+        'Find documents by name or recognized content',
+        Icons.search_rounded,
+        5
+      ),
+      (
+        'Categories',
+        'Browse document types and tags',
+        Icons.category_outlined,
+        2
+      ),
+      (
+        'Expiry tracking',
+        'See documents with upcoming expiry dates',
+        Icons.event_available_outlined,
+        6
+      ),
+      (
+        'Expiry reminders',
+        'Review reminders stored on this computer',
+        Icons.notifications_active_outlined,
+        10
+      ),
+      (
+        'Ask your documents',
+        'Search local OCR excerpts with source citations',
+        Icons.question_answer_outlined,
+        11
+      ),
+      ('Activity', 'View recent processing history', Icons.history_rounded, 7),
+      (
+        'Settings',
+        'Connection and workspace information',
+        Icons.settings_outlined,
+        8
+      ),
+    ];
+    return Align(
+      alignment: Alignment.topLeft,
+      child: SizedBox(
+        width: 760,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Optional tools are here when you need them.',
+                style: TextStyle(color: Colors.grey[600])),
+            const SizedBox(height: 18),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: loading ? null : exportMetadata,
+                icon: const Icon(Icons.download_outlined),
+                label: const Text('Export metadata CSV'),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Expanded(
+              child: ListView.separated(
+                itemCount: tools.length,
+                separatorBuilder: (_, __) =>
+                    const Divider(height: 1, indent: 54),
+                itemBuilder: (context, index) {
+                  final (title, description, icon, page) = tools[index];
+                  return ListTile(
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    leading: Icon(icon, color: const Color(0xFF4F46E5)),
+                    title: Text(title,
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: Text(description),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => setState(() => selectedIndex = page),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget documentsPage() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            FilledButton.icon(
+              onPressed: loading ? null : uploadDocument,
+              icon: const Icon(Icons.upload_file_rounded),
+              label: const Text('Upload document'),
+            ),
+            const SizedBox(width: 10),
+            OutlinedButton.icon(
+              onPressed: loading ? null : importMultipleDocuments,
+              icon: const Icon(Icons.library_add_outlined),
+              label: const Text('Import multiple'),
+            ),
+            const SizedBox(width: 10),
+            OutlinedButton.icon(
+              onPressed: loading ? null : processInbox,
+              icon: const Icon(Icons.play_arrow_rounded),
+              label: const Text('Process inbox'),
+            ),
+            const SizedBox(width: 10),
+            OutlinedButton.icon(
+              onPressed: loading ? null : pickFolder,
+              icon: const Icon(Icons.create_new_folder_outlined),
+              label: const Text('Choose folder'),
+            ),
+            const Spacer(),
+            SizedBox(
+              width: 270,
+              child: TextField(
+                controller: searchController,
+                onSubmitted: (_) => search(),
+                decoration: InputDecoration(
+                  hintText: 'Search documents',
+                  prefixIcon: const Icon(Icons.search_rounded, size: 19),
+                  isDense: true,
+                  filled: true,
+                  fillColor: Colors.white,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: Color(0xFFE5E7EB))),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Text('${documents.length} documents',
+              style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: Row(
+            children: [
+              Expanded(flex: 3, child: documentTable(documents)),
+              const SizedBox(width: 16),
+              Expanded(flex: 2, child: detailPanel()),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget foldersPage() {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.8),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: const Color(0xFFE6EAF3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Approved Folders',
+                  style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF111827)),
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: pickFolder,
+                icon: const Icon(Icons.add_rounded),
+                label: const Text('Add Folder'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF0F172A),
+                  foregroundColor: Colors.white,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'DocVault only watches folders approved here. Place supported files in these folders to trigger processing automatically.',
+            style: TextStyle(color: Colors.grey[700], fontSize: 13),
+          ),
+          const SizedBox(height: 18),
+          Expanded(
+            child: folderItems.isEmpty && folders.isEmpty
+                ? const Center(child: Text('No folders approved yet.'))
+                : ListView.separated(
+                    itemCount: folderItems.isNotEmpty
+                        ? folderItems.length
+                        : folders.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 10),
+                    itemBuilder: (context, index) {
+                      final item = folderItems.isNotEmpty
+                          ? folderItems[index] as Map<String, dynamic>
+                          : <String, dynamic>{
+                              'path': folders[index],
+                              'status': 'enabled'
+                            };
+                      final folder = item['path']?.toString() ?? '';
+                      final status = item['status']?.toString() ?? 'enabled';
+                      final enabled = status == 'enabled';
+                      return Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF8FAFF),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                              color: enabled
+                                  ? const Color(0xFFD7E4FF)
+                                  : const Color(0xFFF3D6D6)),
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: enabled
+                                    ? const Color(0xFFE0EAFF)
+                                    : const Color(0xFFFFE4E6),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Icon(
+                                  enabled
+                                      ? Icons.folder_open_outlined
+                                      : Icons.pause_circle_outline,
+                                  color: enabled
+                                      ? const Color(0xFF3366FF)
+                                      : const Color(0xFFB42318)),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(folder,
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w800,
+                                          color: Color(0xFF111827))),
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      _miniBadge(
+                                          enabled ? 'Watching' : 'Paused',
+                                          enabled
+                                              ? const Color(0xFFDCFCE7)
+                                              : const Color(0xFFFFE4E6),
+                                          enabled
+                                              ? const Color(0xFF166534)
+                                              : const Color(0xFFB42318)),
+                                      _miniBadge(
+                                          'Seen ${item['files_seen'] ?? 0}',
+                                          const Color(0xFFEFF6FF),
+                                          const Color(0xFF1D4ED8)),
+                                      _miniBadge(
+                                          'Queued ${item['files_queued'] ?? 0}',
+                                          const Color(0xFFF5F3FF),
+                                          const Color(0xFF6D28D9)),
+                                      _miniBadge(
+                                          'Duplicates ${item['duplicate_skipped'] ?? 0}',
+                                          const Color(0xFFFFF7ED),
+                                          const Color(0xFFC2410C)),
+                                      if ((item['last_scan_at'] ?? '')
+                                          .toString()
+                                          .isNotEmpty)
+                                        _miniBadge(
+                                            'Last scan ${item['last_scan_at']}',
+                                            const Color(0xFFF1F5F9),
+                                            const Color(0xFF475569)),
+                                    ],
+                                  ),
+                                  if ((item['last_error'] ?? '')
+                                      .toString()
+                                      .isNotEmpty) ...[
+                                    const SizedBox(height: 8),
+                                    Text(item['last_error'].toString(),
+                                        style: const TextStyle(
+                                            color: Color(0xFFB42318),
+                                            fontSize: 12)),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Tooltip(
+                              message: 'Include subfolders',
+                              child: Switch(
+                                value: item['recursive'] == true ||
+                                    item['recursive'] == 1,
+                                onChanged: (value) =>
+                                    setFolderRecursive(folder, value),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: enabled
+                                  ? 'Pause monitoring'
+                                  : 'Resume monitoring',
+                              icon: Icon(enabled
+                                  ? Icons.pause_rounded
+                                  : Icons.play_arrow_rounded),
+                              onPressed: () => setFolderStatus(
+                                  folder, enabled ? 'paused' : 'enabled'),
+                            ),
+                            IconButton(
+                              tooltip: 'Remove folder',
+                              icon: const Icon(Icons.delete_outline_rounded),
+                              onPressed: () => removeFolder(folder),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget reviewPage() {
+    return Row(
+      children: [
+        Expanded(flex: 3, child: documentTable(reviewItems)),
+        const SizedBox(width: 16),
+        Expanded(flex: 2, child: detailPanel(showActions: true)),
+      ],
+    );
+  }
+
+  Widget categoriesPage() {
+    final types = categoryData?['document_types'] as List<dynamic>? ?? [];
+    final tags = categoryData?['tags'] as List<dynamic>? ?? [];
+    return Row(
+      children: [
+        Expanded(
+            child: _categoryList(
+                'Document Types', types, Icons.description_outlined)),
+        const SizedBox(width: 16),
+        Expanded(child: _categoryList('Tags', tags, Icons.sell_outlined)),
+      ],
+    );
+  }
+
+  Widget searchPage() {
+    return Column(
+      children: [
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.82),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0xFFE5E7EB)),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                  child: textField(searchController,
+                      'Search passport, Riya Sharma, 2025 marksheet...')),
+              const SizedBox(width: 10),
+              FilledButton.icon(
+                  onPressed: loading ? null : search,
+                  icon: const Icon(Icons.search),
+                  label: const Text('Search')),
+              const SizedBox(width: 10),
+              OutlinedButton(
+                  onPressed: loading ? null : refreshAll,
+                  child: const Text('Reset')),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        Expanded(child: documentTable(documents)),
+      ],
+    );
+  }
+
+  Widget expiryPage() {
+    final data = expiryData ?? {};
+    final buckets = data['buckets'] as Map<String, dynamic>? ?? {};
+    final expiringDocs = data['documents'] as List<dynamic>? ?? [];
+    return Column(
+      children: [
+        Align(
+          alignment: Alignment.centerRight,
+          child: OutlinedButton.icon(
+            onPressed: loading ? null : createExpiryReminders,
+            icon: const Icon(Icons.notifications_active_outlined),
+            label: const Text('Create reminders'),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            _summaryCount(
+                '${buckets['expired'] ?? 0}', 'expired', Icons.error_outline),
+            const SizedBox(width: 20),
+            _summaryCount('${buckets['critical_7_days'] ?? 0}', 'within 7 days',
+                Icons.warning_amber_outlined),
+            const SizedBox(width: 20),
+            _summaryCount('${buckets['upcoming_30_days'] ?? 0}',
+                'within 30 days', Icons.event_outlined),
+            const SizedBox(width: 20),
+            _summaryCount('${buckets['upcoming_90_days'] ?? 0}',
+                'within 90 days', Icons.calendar_month_outlined),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Expanded(child: _expiryList(expiringDocs)),
+      ],
+    );
+  }
+
+  Widget remindersPage() {
+    return _simplePanel(
+      title: 'Upcoming reminders',
+      child: reminderItems.isEmpty
+          ? const Center(child: Text('No pending reminders.'))
+          : ListView.separated(
+              itemCount: reminderItems.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (context, index) {
+                final reminder = reminderItems[index] as Map<String, dynamic>;
+                final id = reminder['id'] as int;
+                return ListTile(
+                  tileColor: const Color(0xFFF8FAFF),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12)),
+                  leading: const Icon(Icons.notifications_outlined),
+                  title: Text(reminder['message']?.toString() ?? 'Reminder'),
+                  subtitle: Text(
+                      '${reminder['reminder_date'] ?? ''}${reminder['current_filename'] == null ? '' : ' · ${reminder['current_filename']}'}'),
+                  trailing: Wrap(
+                    spacing: 4,
+                    children: [
+                      IconButton(
+                        tooltip: 'Complete reminder',
+                        onPressed: () => updateReminder(id, 'completed'),
+                        icon: const Icon(Icons.check_circle_outline),
+                      ),
+                      IconButton(
+                        tooltip: 'Dismiss reminder',
+                        onPressed: () => updateReminder(id, 'dismissed'),
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+    );
+  }
+
+  Widget assistantPage() {
+    final response = assistantData;
+    final sources = response?['sources'] as List<dynamic>? ?? [];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: _simplePanel(
+            title: 'Ask your documents',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                    'Searches your local OCR index and returns cited excerpts. No external AI service is used. Enable it in the backend environment to use this tool.'),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: questionController,
+                        onSubmitted: (_) => askDocuments(),
+                        decoration: const InputDecoration(
+                          hintText:
+                              'What does my passport say about nationality?',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    FilledButton(
+                      onPressed: loading ? null : askDocuments,
+                      child: const Text('Search'),
+                    ),
+                  ],
+                ),
+                if (response != null) ...[
+                  const SizedBox(height: 16),
+                  Text(response['answer']?.toString() ?? ''),
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: ListView.separated(
+                      itemCount: sources.length,
+                      separatorBuilder: (_, __) => const Divider(),
+                      itemBuilder: (context, index) {
+                        final source = sources[index] as Map<String, dynamic>;
+                        return ListTile(
+                          title: Text(
+                              '${source['filename'] ?? 'Document'} · #${source['document_id']}'),
+                          subtitle: Text(source['excerpt']?.toString() ?? ''),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget activityPage() {
+    return _activityPanel(activityItems);
+  }
+
+  Widget settingsPage() {
+    return Row(
+      children: [
+        Expanded(child: foldersPage()),
+        const SizedBox(width: 16),
+        Expanded(
+          child: _simplePanel(
+            title: 'System Settings',
+            child: ListView(
+              children: [
+                _settingsTile('Backend URL', baseUrlController.text),
+                _settingsTile('Authentication', 'Token based local access'),
+                _settingsTile(
+                    'Processing', 'Local OCR, classification, review queue'),
+                _settingsTile('Privacy', 'Documents remain on this computer'),
+                _settingsTile(
+                    'Auto refresh', 'Every 6 seconds while connected'),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _miniBadge(String label, Color background, Color foreground) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+            color: foreground, fontSize: 12, fontWeight: FontWeight.w800),
+      ),
+    );
+  }
+
+  Widget _simplePanel({required String title, required Widget child}) {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.84),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title,
+              style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF111827))),
+          const SizedBox(height: 14),
+          Expanded(child: child),
+        ],
+      ),
+    );
+  }
+
+  Widget _categoryList(String title, List<dynamic> rows, IconData icon) {
+    return _simplePanel(
+      title: title,
+      child: rows.isEmpty
+          ? const Center(child: Text('No category data yet.'))
+          : ListView.separated(
+              itemCount: rows.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (context, index) {
+                final row = rows[index] as Map<String, dynamic>;
+                return Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFF),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(icon, color: const Color(0xFF4F46E5)),
+                      const SizedBox(width: 12),
+                      Expanded(
+                          child: Text(row['name']?.toString() ?? 'Unknown',
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w700))),
+                      Text('${row['count'] ?? 0}',
+                          style: const TextStyle(fontWeight: FontWeight.w900)),
+                    ],
+                  ),
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _expiryList(List<dynamic> rows) {
+    return _simplePanel(
+      title: 'Expiry Tracking',
+      child: rows.isEmpty
+          ? const Center(child: Text('No expiry dates found yet.'))
+          : ListView.separated(
+              itemCount: rows.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (context, index) {
+                final row = rows[index] as Map<String, dynamic>;
+                return ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: const Color(0xFFF8FAFF),
+                  leading: const Icon(Icons.event_available_outlined,
+                      color: Color(0xFF8B5CF6)),
+                  title:
+                      Text(row['current_filename']?.toString() ?? 'Document'),
+                  subtitle: Text(
+                      '${row['document_type'] ?? 'other'} · ${row['expiry_date'] ?? '-'} · ${row['bucket'] ?? '-'}'),
+                  trailing: Text('${row['days_remaining'] ?? '-'} days'),
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _activityPanel(List<dynamic> rows) {
+    return _simplePanel(
+      title: 'Activity Timeline',
+      child: rows.isEmpty
+          ? const Center(child: Text('No activity yet.'))
+          : ListView.separated(
+              itemCount: rows.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 10),
+              itemBuilder: (context, index) {
+                final row = rows[index] as Map<String, dynamic>;
+                final action = row['action']?.toString() ?? 'activity';
+                final filename = row['current_filename']?.toString() ??
+                    row['new_filename']?.toString() ??
+                    row['old_filename']?.toString() ??
+                    'Document';
+                final timestamp = row['timestamp']?.toString() ?? '';
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE0E7FF),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: const Icon(Icons.bolt_outlined,
+                          size: 18, color: Color(0xFF4F46E5)),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(action.replaceAll('_', ' '),
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w800)),
+                          const SizedBox(height: 3),
+                          Text(filename,
+                              style: TextStyle(
+                                  color: Colors.grey[700], fontSize: 12)),
+                          if (timestamp.isNotEmpty)
+                            Text(timestamp,
+                                style: TextStyle(
+                                    color: Colors.grey[500], fontSize: 11)),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _settingsTile(String title, String value) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFF),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
+          const SizedBox(height: 4),
+          Text(value, style: TextStyle(color: Colors.grey[700])),
+        ],
+      ),
+    );
+  }
+
+  Widget documentTable(List<dynamic> rows) {
+    if (rows.isEmpty) {
+      return Container(
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.82),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: const Color(0xFFE5E7EB)),
+        ),
+        child: const Center(
+          child: Text('No documents yet. Upload a file or approve a folder.'),
+        ),
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.82),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: ListView.separated(
+        padding: const EdgeInsets.all(8),
+        itemCount: rows.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 8),
+        itemBuilder: (context, index) {
+          final row = rows[index] as Map<String, dynamic>;
+          final id = row['id'] as int;
+          final fileName = row['current_filename']?.toString() ??
+              row['filename']?.toString() ??
+              'Document';
+          final documentType = row['document_type']?.toString() ?? 'other';
+          final statusText = row['status']?.toString() ?? '-';
+          final confidence =
+              row['classification_confidence'] ?? row['confidence'] ?? 0;
+          final decision = row['decision']?.toString() ?? '';
+
+          return Material(
+            color: selectedDocumentId == id
+                ? const Color(0xFFEEF2FF)
+                : Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: () => selectDocument(id),
+              child: Container(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 46,
+                      height: 46,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE0E7FF),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(Icons.insert_drive_file_outlined,
+                          color: Color(0xFF4F46E5)),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(fileName,
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF111827))),
+                          const SizedBox(height: 4),
+                          Text(
+                            '$documentType · $statusText · confidence $confidence',
+                            style: TextStyle(
+                                color: Colors.grey[600], fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    decisionChip(decision, status: statusText),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget detailPanel({bool showActions = false}) {
+    final doc = selectedDocument;
+    if (doc == null) {
+      return Container(
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.82),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: const Color(0xFFE5E7EB)),
+        ),
+        child: const Center(
+          child: Padding(
+            padding: EdgeInsets.all(24),
+            child: Text(
+                'Select a document to see OCR, fields, and review actions.'),
+          ),
+        ),
+      );
+    }
+
+    final fields = doc['fields'] as List<dynamic>? ?? [];
+    final fileName = doc['current_filename']?.toString() ?? 'Document';
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.88),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    fileName,
+                    style: const TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF111827)),
+                  ),
+                ),
+                decisionChip(doc['decision']?.toString() ?? '',
+                    status: doc['status']?.toString()),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                Chip(label: Text(doc['document_type']?.toString() ?? 'other')),
+                Chip(label: Text(doc['status']?.toString() ?? '-')),
+              ],
+            ),
+            const SizedBox(height: 18),
+            _sectionTitle('Document Preview'),
+            const SizedBox(height: 10),
+            Container(
+              height: 280,
+              width: double.infinity,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: const Color(0xFFF8FAFC),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Image.network(
+                api.uri('/api/documents/${doc['id']}/preview').toString(),
+                headers: api.headers,
+                fit: BoxFit.contain,
+                loadingBuilder: (context, child, progress) => progress == null
+                    ? child
+                    : const Center(child: CircularProgressIndicator()),
+                errorBuilder: (context, error, stackTrace) => const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('Document preview is unavailable.'),
+                ),
+              ),
+            ),
+            const SizedBox(height: 18),
+            _sectionTitle('Extracted Fields'),
+            const SizedBox(height: 10),
+            if (fields.isEmpty)
+              const Text('No fields were extracted from this document.')
+            else
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: fields.map((field) {
+                  final item = field as Map<String, dynamic>;
+                  final label = item['field_name']?.toString() ?? 'Field';
+                  final value = item['field_value']?.toString() ?? '-';
+                  return Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                    constraints:
+                        const BoxConstraints(minWidth: 150, maxWidth: 220),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF8FAFF),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(label,
+                            style: TextStyle(
+                                color: Colors.grey[600],
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600)),
+                        const SizedBox(height: 4),
+                        Text(value,
+                            style: const TextStyle(
+                                color: Color(0xFF111827),
+                                fontWeight: FontWeight.w700)),
+                      ],
+                    ),
+                  );
+                }).toList(),
+              ),
+            const SizedBox(height: 18),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: reprocessSelected,
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('Reprocess'),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: approveSelected,
+                    icon: const Icon(Icons.check_circle_rounded),
+                    label: const Text('Approve'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF10B981),
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: downloadSelected,
+                  icon: const Icon(Icons.download_outlined),
+                  label: const Text('Save a copy'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: exportSelectedArchive,
+                  icon: const Icon(Icons.archive_outlined),
+                  label: const Text('Export ZIP'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: printSelected,
+                  icon: const Icon(Icons.print_outlined),
+                  label: const Text('Print'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionTitle(String title) {
+    return Text(
+      title,
+      style: const TextStyle(
+          fontSize: 15, fontWeight: FontWeight.w800, color: Color(0xFF111827)),
+    );
+  }
+
+  Widget decisionChip(String decision, {String? status}) {
+    final label = switch (status) {
+      'processing' => 'PROCESSING',
+      'failed' => 'FAILED',
+      _ => decision.isEmpty ? 'UNCLASSIFIED' : decision.toUpperCase(),
+    };
+    final color = switch (label) {
+      'GREEN' => const Color(0xFF18864B),
+      'YELLOW' => const Color(0xFFA66F00),
+      'RED' => const Color(0xFFB42318),
+      _ => const Color(0xFF64748B),
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style:
+            TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w800),
+      ),
+    );
+  }
+
+  Widget textField(TextEditingController controller, String hint,
+      {bool obscure = false}) {
+    return TextField(
+      controller: controller,
+      obscureText: obscure,
+      style: const TextStyle(fontSize: 14),
+      decoration: InputDecoration(
+        hintText: hint,
+        filled: true,
+        fillColor: Colors.white,
+        isDense: true,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: Color(0xFFE5E7EB)),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: Color(0xFFE5E7EB)),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: Color(0xFF6366F1)),
+        ),
+      ),
+    );
+  }
+}

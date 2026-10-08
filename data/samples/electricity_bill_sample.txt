@@ -1,0 +1,8 @@
+SYNTHETIC / SAMPLE / NOT VALID
+Electricity Bill
+Provider: Sample Power Board
+Customer Name: Riya Sharma
+Bill Number: EB-1001
+Bill Date: 01/09/2026
+Amount: 980.50
+Due Date: 15/09/2026

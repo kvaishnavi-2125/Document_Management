@@ -1,0 +1,197 @@
+aadhaar:
+  keywords: ["aadhaar", "uidai", "unique identification", "government of india", "आधार"]
+  expected_fields: ["name", "date_of_birth", "gender", "aadhaar_number"]
+  filename_template: "Aadhaar_{name}_{aadhaar_last4}"
+  destination_folder: "Identity"
+  tags: ["identity", "government", "personal"]
+  regex:
+    aadhaar_number: "\\b(?:\\d{4}\\s?){3}\\b"
+  validation: ["aadhaar_number"]
+  size_evidence:
+    ID-1: 0.10
+pan_card:
+  keywords: ["income tax", "permanent account number", "pan", "भारत सरकार"]
+  expected_fields: ["name", "father_name", "date_of_birth", "pan_number"]
+  filename_template: "PAN_{name}_{pan_number}"
+  destination_folder: "Identity"
+  tags: ["identity", "government", "finance"]
+  regex:
+    pan_number: "\\b[A-Z]{5}[0-9]{4}[A-Z]\\b"
+  validation: ["pan_number"]
+  size_evidence:
+    ID-1: 0.06
+passport:
+  keywords: ["passport", "republic of india", "nationality", "place of birth"]
+  expected_fields: ["name", "passport_number", "nationality", "date_of_birth", "date_of_expiry"]
+  filename_template: "Passport_{name}_{passport_number}"
+  destination_folder: "Identity"
+  tags: ["identity", "government", "travel", "expiry"]
+  regex:
+    passport_number: "\\b[A-Z][0-9]{7}\\b"
+  validation: ["passport_number", "date_of_expiry"]
+driving_license:
+  keywords: ["driving licence", "driving license", "dl no", "transport"]
+  expected_fields: ["name", "license_number", "date_of_birth", "date_of_expiry"]
+  filename_template: "Driving_License_{name}_{license_number}"
+  destination_folder: "Identity"
+  tags: ["identity", "government", "vehicle", "expiry"]
+  regex:
+    license_number: "\\b[A-Z]{2}[0-9]{2}\\s?[0-9]{11}\\b"
+voter_id:
+  keywords: ["election commission", "voter", "elector"]
+  expected_fields: ["name", "voter_id"]
+  filename_template: "Voter_ID_{name}_{voter_id}"
+  destination_folder: "Identity"
+  tags: ["identity", "government"]
+ssc_marksheet:
+  keywords: ["ssc", "secondary school certificate", "marksheet", "statement of marks"]
+  expected_fields: ["student_name", "roll_number", "examination", "total", "percentage", "result", "year"]
+  filename_template: "SSC_Marksheet_{student_name}_{year}"
+  destination_folder: "Education"
+  tags: ["education", "marksheet", "certificate"]
+  size_evidence:
+    A4: 0.10
+hsc_marksheet:
+  keywords: ["hsc", "higher secondary", "marksheet", "statement of marks"]
+  expected_fields: ["student_name", "roll_number", "examination", "total", "percentage", "result", "year"]
+  filename_template: "HSC_Marksheet_{student_name}_{year}"
+  destination_folder: "Education"
+  tags: ["education", "marksheet", "certificate"]
+  size_evidence:
+    A4: 0.10
+college_marksheet:
+  keywords: ["university", "semester", "college", "marksheet", "grade"]
+  expected_fields: ["student_name", "roll_number", "institution", "examination", "percentage", "result", "year"]
+  filename_template: "College_Marksheet_{student_name}_{year}"
+  destination_folder: "Education"
+  tags: ["education", "marksheet"]
+  size_evidence:
+    A4: 0.10
+degree_certificate:
+  keywords: ["degree", "bachelor", "master", "university", "certificate"]
+  expected_fields: ["student_name", "institution", "year"]
+  filename_template: "Degree_Certificate_{student_name}_{year}"
+  destination_folder: "Education"
+  tags: ["education", "certificate"]
+leaving_certificate:
+  keywords: ["leaving certificate", "school leaving", "leaving"]
+  expected_fields: ["student_name", "institution", "date"]
+  filename_template: "Leaving_Certificate_{student_name}_{date}"
+  destination_folder: "Education"
+  tags: ["education", "certificate"]
+transfer_certificate:
+  keywords: ["transfer certificate", "tc"]
+  expected_fields: ["student_name", "institution", "date"]
+  filename_template: "Transfer_Certificate_{student_name}_{date}"
+  destination_folder: "Education"
+  tags: ["education", "certificate"]
+bonafide_certificate:
+  keywords: ["bonafide", "bona fide", "certificate"]
+  expected_fields: ["student_name", "institution", "date"]
+  filename_template: "Bonafide_Certificate_{student_name}_{date}"
+  destination_folder: "Education"
+  tags: ["education", "certificate"]
+internship_completion_certificate:
+  keywords: ["internship completion certificate", "internship certificate", "completion certificate", "successfully completed internship", "internship program", "industrial training", "to whom it may concern"]
+  expected_fields: ["name", "date", "company"]
+  filename_template: "Internship_Completion_Certificate_{name}_{date}"
+  destination_folder: "Education"
+  tags: ["education", "certificate", "internship"]
+cap_allotment:
+  keywords: ["cap allotment", "allotment letter", "seat allotment", "cet cell", "centralized admission process", "choice code", "institute allotted"]
+  expected_fields: ["student_name", "institution", "year"]
+  filename_template: "CAP_Allotment_{student_name}_{year}"
+  destination_folder: "Education"
+  tags: ["education", "admission"]
+college_identity_card:
+  keywords: ["college identity", "college id card", "student id card", "institutional id", "student identity"]
+  expected_fields: ["student_name", "institution"]
+  filename_template: "College_ID_{student_name}"
+  destination_folder: "Education"
+  tags: ["education", "identity"]
+resume:
+  keywords: ["resume", "curriculum vitae", "skills", "experience", "education"]
+  expected_fields: ["name", "email", "phone"]
+  filename_template: "Resume_{name}"
+  destination_folder: "Employment"
+  tags: ["employment", "personal"]
+offer_letter:
+  keywords: ["offer letter", "appointment", "salary", "joining"]
+  expected_fields: ["name", "date", "company"]
+  filename_template: "Offer_Letter_{name}_{date}"
+  destination_folder: "Employment"
+  tags: ["employment"]
+salary_slip:
+  keywords: ["salary slip", "payslip", "gross salary", "net pay"]
+  expected_fields: ["name", "date", "total_amount"]
+  filename_template: "Salary_Slip_{name}_{date}"
+  destination_folder: "Finance"
+  tags: ["employment", "finance"]
+bank_statement:
+  keywords: ["bank statement", "account statement", "transaction", "balance", "bank passbook", "passbook", "ifsc", "micr", "account number"]
+  expected_fields: ["name", "date"]
+  filename_template: "Bank_Statement_{name}_{date}"
+  destination_folder: "Finance"
+  tags: ["finance"]
+invoice:
+  keywords: ["invoice", "tax invoice", "bill to", "total amount", "gst"]
+  expected_fields: ["invoice_number", "vendor", "date", "total_amount"]
+  filename_template: "Invoice_{vendor}_{invoice_number}_{date}"
+  destination_folder: "Finance"
+  tags: ["finance", "invoice"]
+  regex:
+    invoice_number: "(?:invoice\\s*(?:no|number|#)?\\s*[:\\-]?\\s*)([A-Z0-9\\-/]+)"
+electricity_bill:
+  keywords: ["electricity bill", "consumer number", "bill amount", "due date", "mahavitaran"]
+  expected_fields: ["customer_name", "provider", "bill_number", "bill_date", "amount", "due_date"]
+  filename_template: "Electricity_Bill_{customer_name}_{bill_date}"
+  destination_folder: "Finance"
+  tags: ["finance", "utility", "bill"]
+medical_report:
+  keywords: ["medical report", "pathology", "diagnosis", "patient"]
+  expected_fields: ["name", "date"]
+  filename_template: "Medical_Report_{name}_{date}"
+  destination_folder: "Medical"
+  tags: ["medical"]
+insurance:
+  keywords: ["insurance", "policy", "premium", "sum insured"]
+  expected_fields: ["policy_number", "holder_name", "start_date", "expiry_date"]
+  filename_template: "Insurance_{holder_name}_{expiry_date}"
+  destination_folder: "Finance"
+  tags: ["finance", "insurance", "expiry"]
+vehicle_rc:
+  keywords: ["registration certificate", "vehicle", "chassis", "engine"]
+  expected_fields: ["registration_number", "owner_name"]
+  filename_template: "Vehicle_RC_{owner_name}_{registration_number}"
+  destination_folder: "Vehicle"
+  tags: ["vehicle", "government"]
+rent_agreement:
+  keywords: ["rent agreement", "lease", "landlord", "tenant"]
+  expected_fields: ["name", "date"]
+  filename_template: "Rent_Agreement_{name}_{date}"
+  destination_folder: "Property"
+  tags: ["property"]
+birth_certificate:
+  keywords: ["birth certificate", "date of birth", "place of birth"]
+  expected_fields: ["name", "date_of_birth"]
+  filename_template: "Birth_Certificate_{name}_{date_of_birth}"
+  destination_folder: "Identity"
+  tags: ["identity", "certificate"]
+income_certificate:
+  keywords: ["income certificate", "annual income", "tehsildar"]
+  expected_fields: ["name", "date"]
+  filename_template: "Income_Certificate_{name}_{date}"
+  destination_folder: "Finance"
+  tags: ["finance", "certificate", "government"]
+caste_certificate:
+  keywords: ["caste certificate", "category", "scheduled"]
+  expected_fields: ["name", "date"]
+  filename_template: "Caste_Certificate_{name}_{date}"
+  destination_folder: "Identity"
+  tags: ["identity", "certificate", "government"]
+other:
+  keywords: []
+  expected_fields: []
+  filename_template: "Document_{sha8}"
+  destination_folder: "Other"
+  tags: ["other"]

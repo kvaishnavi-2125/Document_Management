@@ -1,0 +1,7 @@
+SYNTHETIC / SAMPLE / NOT VALID
+Resume
+Riya Sharma
+Email: riya.sample@example.test
+Phone: 9876543210
+Skills: Python, SQL, FastAPI
+Experience: Sample project internship

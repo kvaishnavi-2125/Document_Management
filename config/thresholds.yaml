@@ -1,0 +1,7 @@
+green: 0.90
+yellow: 0.60
+max_retries: 3
+stable_wait_seconds: 0.2
+stable_checks: 1
+review_yellow: true
+size_tolerance_mm: 3

@@ -1,0 +1,6 @@
+SYNTHETIC / SAMPLE / NOT VALID
+Insurance Policy
+Holder: Riya Sharma
+Policy Number: POL-2026-XYZ
+Start Date: 15/08/2026
+Expiry Date: 15/08/2027

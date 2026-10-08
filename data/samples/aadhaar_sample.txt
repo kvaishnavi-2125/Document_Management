@@ -1,0 +1,6 @@
+SYNTHETIC / SAMPLE / NOT VALID
+Government of India Aadhaar Sample
+Name: Riya Sharma
+DOB: 12/08/2005
+Gender: Female
+Aadhaar: 2345 6789 0123

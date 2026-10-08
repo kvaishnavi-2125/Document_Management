@@ -1,0 +1,9 @@
+SYNTHETIC / SAMPLE / NOT VALID
+University College Semester Marksheet
+Student Name: Riya Sharma
+Roll No: COL12345
+Institution: Sample College
+Examination: Semester 1
+Percentage: 84.50
+Result: Pass
+Year: 2026

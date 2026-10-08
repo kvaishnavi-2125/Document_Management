@@ -1,0 +1,9 @@
+default_template: "{document_type}_{name}_{date}"
+fallback_template: "{document_type}_{sha8}"
+date_fields:
+  - date
+  - bill_date
+  - date_of_birth
+  - date_of_expiry
+  - expiry_date
+  - year

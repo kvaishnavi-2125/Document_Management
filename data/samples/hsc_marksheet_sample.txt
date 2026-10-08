@@ -1,0 +1,12 @@
+SYNTHETIC / SAMPLE / NOT VALID
+Higher Secondary HSC Marksheet
+Student Name: Riya Sharma
+Roll No: HSC12345
+Examination: HSC
+Physics 88
+Chemistry 87
+Biology 90
+Total: 430
+Percentage: 86.00
+Result: Pass
+Year: 2026

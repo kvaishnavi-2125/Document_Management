@@ -1,0 +1,7 @@
+SYNTHETIC / SAMPLE / NOT VALID
+Republic of India Passport
+Name: Riya Sharma
+Passport: Z1234567
+Nationality: Indian
+Date of Birth: 12/08/2005
+Date of Expiry: 15/08/2036
