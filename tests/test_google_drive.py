@@ -117,3 +117,47 @@ def test_drive_writeback_moves_and_renames_opted_in_document(
         assert conn.execute(
             "SELECT writeback_status FROM drive_files WHERE drive_file_id='drive-file'"
         ).fetchone()["writeback_status"] == "complete"
+
+
+def test_drive_sync_persists_per_source_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "sync-progress.db"
+    database.init_db(db_path)
+    with database.get_connection(db_path) as conn:
+        conn.execute(
+            "INSERT INTO drive_sources(folder_id,name) VALUES (?,?)",
+            ("source-folder", "Source"),
+        )
+    monkeypatch.setattr(
+        google_drive,
+        "get_connection",
+        lambda: database.get_connection(db_path),
+    )
+    monkeypatch.setattr(
+        google_drive,
+        "_list_files",
+        lambda service, folder_id, recursive: [
+            {"id": "file-1", "name": "first.pdf"},
+            {"id": "file-2", "name": "second.pdf"},
+        ],
+    )
+    monkeypatch.setattr(
+        google_drive,
+        "_download_and_process",
+        lambda service, source_id, item: "downloaded",
+    )
+
+    result = google_drive._sync_source(
+        object(),
+        {"id": 1, "folder_id": "source-folder", "name": "Source"},
+    )
+
+    assert result["seen"] == 2
+    assert result["downloaded"] == 2
+    with database.get_connection(db_path) as conn:
+        source = conn.execute("SELECT * FROM drive_sources").fetchone()
+    assert source["sync_status"] == "completed"
+    assert source["sync_total"] == source["sync_processed"] == 2
+    assert source["sync_current_file"] is None

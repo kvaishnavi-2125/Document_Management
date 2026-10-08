@@ -361,8 +361,13 @@ class _HomeScreenState extends State<HomeScreen> {
     await runTask(() async {
       final result = await api.postJson('/api/drive/sync', {});
       await refreshAll(silent: true);
-      setMessage(
-          'Drive sync complete: ${result['downloaded']} downloaded, ${result['duplicates']} duplicates, ${result['failed']} failed.');
+      setMessage(switch (result['status']) {
+        'queued' => 'Drive sync started. Progress is shown on the folder card.',
+        'already_running' =>
+          'A Drive sync is already in progress. Progress is shown on the folder card.',
+        'no_sources' => 'Add a Drive folder before starting a sync.',
+        _ => 'Drive sync request submitted.',
+      });
     });
   }
 
@@ -1874,7 +1879,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             color: Color(0xFF111827))),
                     SizedBox(height: 3),
                     Text(
-                        'Approve Drive folders and sync them into the local DocVault pipeline.'),
+                        'Sync approved folders locally. Drive file access is granted at sign-in; write-back stays off unless enabled per source.'),
                   ],
                 ),
               ),
@@ -1940,7 +1945,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (driveSources.isNotEmpty) ...[
             const SizedBox(height: 12),
             SizedBox(
-              height: 190,
+              height: 300,
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
                 itemCount: driveSources.length,
@@ -1949,8 +1954,18 @@ class _HomeScreenState extends State<HomeScreen> {
                   final source = driveSources[index] as Map<String, dynamic>;
                   final folderId = source['folder_id']?.toString() ?? '';
                   final enabled = source['status'] == 'enabled';
+                  final syncStatus =
+                      source['sync_status']?.toString() ?? 'idle';
+                  final syncTotal = source['sync_total'] as int? ?? 0;
+                  final syncProcessed = source['sync_processed'] as int? ?? 0;
+                  final syncing =
+                      syncStatus == 'queued' || syncStatus == 'running';
+                  final progress = syncTotal == 0
+                      ? null
+                      : (syncProcessed / syncTotal).clamp(0.0, 1.0);
+                  final lastError = source['last_error']?.toString() ?? '';
                   return Container(
-                    width: 330,
+                    width: 360,
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       color: Colors.white,
@@ -1982,9 +1997,68 @@ class _HomeScreenState extends State<HomeScreen> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                                 color: Colors.grey[600], fontSize: 11)),
+                        const SizedBox(height: 5),
+                        Row(
+                          children: [
+                            if (syncing) ...[
+                              SizedBox(
+                                width: 15,
+                                height: 15,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  value:
+                                      syncStatus == 'running' ? progress : null,
+                                ),
+                              ),
+                              const SizedBox(width: 7),
+                            ],
+                            Expanded(
+                              child: Text(
+                                switch (syncStatus) {
+                                  'queued' => 'Sync queued',
+                                  'running' when syncTotal == 0 =>
+                                    'Scanning Drive folder…',
+                                  'running' =>
+                                    'Processing $syncProcessed of $syncTotal',
+                                  'completed' =>
+                                    'Last sync completed · ${source['last_sync_at'] ?? ''}',
+                                  'completed_with_errors' =>
+                                    'Sync finished with errors · ${source['last_sync_at'] ?? ''}',
+                                  'failed' => 'Sync failed',
+                                  _ => 'Not syncing',
+                                },
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: syncStatus == 'failed' ||
+                                          syncStatus == 'completed_with_errors'
+                                      ? const Color(0xFFB42318)
+                                      : const Color(0xFF475569),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (syncing &&
+                            (source['sync_current_file'] ?? '')
+                                .toString()
+                                .isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 3),
+                            child: Text(
+                              'Current: ${source['sync_current_file']}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  color: Colors.grey[600], fontSize: 10),
+                            ),
+                          ),
                         const SizedBox(height: 8),
                         Wrap(
                           spacing: 6,
+                          runSpacing: 5,
                           children: [
                             _miniBadge(
                                 'Seen ${source['files_seen'] ?? 0}',
@@ -1998,21 +2072,28 @@ class _HomeScreenState extends State<HomeScreen> {
                                 'Dup ${source['duplicate_skipped'] ?? 0}',
                                 const Color(0xFFFFF7ED),
                                 const Color(0xFFC2410C)),
+                            _miniBadge(
+                                'Failed ${source['error_count'] ?? 0}',
+                                const Color(0xFFFFE4E6),
+                                const Color(0xFFB42318)),
                           ],
                         ),
-                        const Spacer(),
                         Row(
                           children: [
-                            const Text('Subfolders',
-                                style: TextStyle(fontSize: 12)),
-                            Switch(
-                              value: source['recursive'] == true ||
-                                  source['recursive'] == 1,
-                              onChanged: (value) =>
-                                  setDriveSourceRecursive(folderId, value),
+                            Expanded(
+                              child: SwitchListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('Subfolders',
+                                    style: TextStyle(fontSize: 11)),
+                                value: source['recursive'] == true ||
+                                    source['recursive'] == 1,
+                                onChanged: (value) =>
+                                    setDriveSourceRecursive(folderId, value),
+                              ),
                             ),
-                            const Spacer(),
                             IconButton(
+                              visualDensity: VisualDensity.compact,
                               tooltip: 'Remove Drive source',
                               icon: const Icon(Icons.delete_outline_rounded),
                               onPressed: () => removeDriveSource(folderId),
@@ -2021,16 +2102,30 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                         Row(
                           children: [
-                            const Text('Write changes to Drive',
-                                style: TextStyle(fontSize: 12)),
-                            Switch(
-                              value: source['writeback_enabled'] == true ||
-                                  source['writeback_enabled'] == 1,
-                              onChanged: (value) =>
-                                  setDriveSourceWriteback(folderId, value),
+                            Expanded(
+                              child: SwitchListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('Write changes to Drive',
+                                    style: TextStyle(fontSize: 11)),
+                                value: source['writeback_enabled'] == true ||
+                                    source['writeback_enabled'] == 1,
+                                onChanged: (value) =>
+                                    setDriveSourceWriteback(folderId, value),
+                              ),
                             ),
                           ],
                         ),
+                        if (lastError.isNotEmpty &&
+                            (syncStatus == 'failed' ||
+                                syncStatus == 'completed_with_errors'))
+                          Text(
+                            lastError,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Color(0xFFB42318), fontSize: 10),
+                          ),
                       ],
                     ),
                   );
@@ -2147,28 +2242,31 @@ class _HomeScreenState extends State<HomeScreen> {
               itemBuilder: (context, index) {
                 final reminder = reminderItems[index] as Map<String, dynamic>;
                 final id = reminder['id'] as int;
-                return ListTile(
-                  tileColor: const Color(0xFFF8FAFF),
+                return Material(
+                  color: const Color(0xFFF8FAFF),
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12)),
-                  leading: const Icon(Icons.notifications_outlined),
-                  title: Text(reminder['message']?.toString() ?? 'Reminder'),
-                  subtitle: Text(
-                      '${reminder['reminder_date'] ?? ''}${reminder['current_filename'] == null ? '' : ' · ${reminder['current_filename']}'}'),
-                  trailing: Wrap(
-                    spacing: 4,
-                    children: [
-                      IconButton(
-                        tooltip: 'Complete reminder',
-                        onPressed: () => updateReminder(id, 'completed'),
-                        icon: const Icon(Icons.check_circle_outline),
-                      ),
-                      IconButton(
-                        tooltip: 'Dismiss reminder',
-                        onPressed: () => updateReminder(id, 'dismissed'),
-                        icon: const Icon(Icons.close_rounded),
-                      ),
-                    ],
+                  clipBehavior: Clip.antiAlias,
+                  child: ListTile(
+                    leading: const Icon(Icons.notifications_outlined),
+                    title: Text(reminder['message']?.toString() ?? 'Reminder'),
+                    subtitle: Text(
+                        '${reminder['reminder_date'] ?? ''}${reminder['current_filename'] == null ? '' : ' · ${reminder['current_filename']}'}'),
+                    trailing: Wrap(
+                      spacing: 4,
+                      children: [
+                        IconButton(
+                          tooltip: 'Complete reminder',
+                          onPressed: () => updateReminder(id, 'completed'),
+                          icon: const Icon(Icons.check_circle_outline),
+                        ),
+                        IconButton(
+                          tooltip: 'Dismiss reminder',
+                          onPressed: () => updateReminder(id, 'dismissed'),
+                          icon: const Icon(Icons.close_rounded),
+                        ),
+                      ],
+                    ),
                   ),
                 );
               },
@@ -2388,17 +2486,20 @@ class _HomeScreenState extends State<HomeScreen> {
               separatorBuilder: (_, __) => const SizedBox(height: 8),
               itemBuilder: (context, index) {
                 final row = rows[index] as Map<String, dynamic>;
-                return ListTile(
+                return Material(
+                  color: const Color(0xFFF8FAFF),
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14)),
-                  tileColor: const Color(0xFFF8FAFF),
-                  leading: const Icon(Icons.event_available_outlined,
-                      color: Color(0xFF8B5CF6)),
-                  title:
-                      Text(row['current_filename']?.toString() ?? 'Document'),
-                  subtitle: Text(
-                      '${row['document_type'] ?? 'other'} · ${row['expiry_date'] ?? '-'} · ${row['bucket'] ?? '-'}'),
-                  trailing: Text('${row['days_remaining'] ?? '-'} days'),
+                  clipBehavior: Clip.antiAlias,
+                  child: ListTile(
+                    leading: const Icon(Icons.event_available_outlined,
+                        color: Color(0xFF8B5CF6)),
+                    title:
+                        Text(row['current_filename']?.toString() ?? 'Document'),
+                    subtitle: Text(
+                        '${row['document_type'] ?? 'other'} · ${row['expiry_date'] ?? '-'} · ${row['bucket'] ?? '-'}'),
+                    trailing: Text('${row['days_remaining'] ?? '-'} days'),
+                  ),
                 );
               },
             ),

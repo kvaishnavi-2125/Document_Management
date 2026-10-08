@@ -154,7 +154,11 @@ CREATE TABLE IF NOT EXISTS drive_sources (
   files_downloaded INTEGER NOT NULL DEFAULT 0,
   duplicate_skipped INTEGER NOT NULL DEFAULT 0,
   error_count INTEGER NOT NULL DEFAULT 0,
-  last_error TEXT
+  last_error TEXT,
+  sync_status TEXT NOT NULL DEFAULT 'idle',
+  sync_total INTEGER NOT NULL DEFAULT 0,
+  sync_processed INTEGER NOT NULL DEFAULT 0,
+  sync_current_file TEXT
 );
 CREATE TABLE IF NOT EXISTS drive_files (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -270,6 +274,10 @@ def init_db(db_path: Path | None = None) -> None:
         conn.executescript(SCHEMA)
         _ensure_column(conn, "reminders", "notified_at", "TEXT")
         _ensure_column(conn, "drive_sources", "writeback_enabled", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "drive_sources", "sync_status", "TEXT NOT NULL DEFAULT 'idle'")
+        _ensure_column(conn, "drive_sources", "sync_total", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "drive_sources", "sync_processed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "drive_sources", "sync_current_file", "TEXT")
         _ensure_column(conn, "drive_files", "parent_folder_id", "TEXT")
         _ensure_column(conn, "drive_files", "writeback_status", "TEXT NOT NULL DEFAULT 'pending'")
     if db_path is None:

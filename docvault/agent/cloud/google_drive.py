@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,9 @@ from docvault.agent.core.protection import (
     read_protected_file,
     store_protected_file,
 )
+
+logger = logging.getLogger(__name__)
+_DRIVE_SYNC_LOCK = threading.Lock()
 
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
@@ -172,10 +177,59 @@ def list_drive_sources() -> list[dict[str, Any]]:
 
 
 def sync_drive_sources() -> dict[str, Any]:
-    service = _service()
+    if not _DRIVE_SYNC_LOCK.acquire(blocking=False):
+        return {"status": "already_running", "sources": list_drive_sources()}
+    try:
+        return _sync_drive_sources_locked()
+    finally:
+        _DRIVE_SYNC_LOCK.release()
+
+
+def queue_drive_sync() -> dict[str, Any]:
+    init_db()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE drive_sources
+            SET sync_status='queued',sync_total=0,sync_processed=0,
+                sync_current_file=NULL,last_error=NULL
+            WHERE status='enabled' AND sync_status NOT IN ('queued','running')
+            """
+        )
+        sources = conn.execute(
+            "SELECT * FROM drive_sources WHERE status!='removed' ORDER BY added_at DESC"
+        ).fetchall()
+    mapped_sources = [row_to_dict(row) or {} for row in sources]
+    if not mapped_sources:
+        sync_status = "no_sources"
+    elif any(source["sync_status"] in {"queued", "running"} for source in mapped_sources):
+        sync_status = "already_running"
+    else:
+        sync_status = "queued"
+    return {"status": sync_status, "sources": mapped_sources}
+
+
+def _sync_drive_sources_locked() -> dict[str, Any]:
     summary = {"seen": 0, "downloaded": 0, "duplicates": 0, "failed": 0, "sources": []}
     with get_connection() as conn:
         sources = conn.execute("SELECT * FROM drive_sources WHERE status='enabled'").fetchall()
+    if not sources:
+        summary["status"] = "completed"
+        summary["items"] = list_drive_sources()
+        return summary
+    try:
+        service = _service()
+    except Exception as exc:
+        with get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE drive_sources SET sync_status='failed',last_error=?,
+                    sync_current_file=NULL
+                WHERE status='enabled' AND sync_status IN ('queued','running')
+                """,
+                (str(exc)[:500],),
+            )
+        raise
     for source in sources:
         result = _sync_source(service, row_to_dict(source) or {})
         summary["seen"] += result["seen"]
@@ -183,6 +237,9 @@ def sync_drive_sources() -> dict[str, Any]:
         summary["duplicates"] += result["duplicates"]
         summary["failed"] += result["failed"]
         summary["sources"].append(result)
+    summary["status"] = (
+        "completed_with_errors" if summary["failed"] else "completed"
+    )
     summary["items"] = list_drive_sources()
     return summary
 
@@ -207,30 +264,95 @@ def _sync_source(service, source: dict[str, Any]) -> dict[str, Any]:
     recursive = bool(source.get("recursive", 0))
     result = {"folder_id": folder_id, "name": source.get("name"), "seen": 0, "downloaded": 0, "duplicates": 0, "failed": 0}
     try:
+        _set_source_sync_state(source_id, "running", current_file=None, total=0, processed=0)
         files = _list_files(service, folder_id, recursive=recursive)
         result["seen"] = len(files)
+        _set_source_sync_state(
+            source_id,
+            "running",
+            current_file=None,
+            total=len(files),
+            processed=0,
+        )
         for item in files:
+            name = str(item.get("name") or item["id"])
+            _set_source_sync_state(
+                source_id,
+                "running",
+                current_file=name,
+                total=len(files),
+                processed=sum(
+                    result[key] for key in ("downloaded", "duplicates", "failed")
+                ),
+            )
             outcome = _download_and_process(service, source_id, item)
             result[outcome] += 1
+            _set_source_sync_state(
+                source_id,
+                "running",
+                current_file=name,
+                total=len(files),
+                processed=sum(
+                    result[key] for key in ("downloaded", "duplicates", "failed")
+                ),
+            )
         with get_connection() as conn:
             conn.execute(
                 """
                 UPDATE drive_sources SET last_sync_at=CURRENT_TIMESTAMP,
                   files_seen=files_seen+?, files_downloaded=files_downloaded+?,
                   duplicate_skipped=duplicate_skipped+?, error_count=error_count+?,
-                  last_error=NULL
+                  last_error=?,sync_status=?,sync_total=?,sync_processed=?,
+                  sync_current_file=NULL
                 WHERE id=?
                 """,
-                (result["seen"], result["downloaded"], result["duplicates"], result["failed"], source_id),
+                (
+                    result["seen"],
+                    result["downloaded"],
+                    result["duplicates"],
+                    result["failed"],
+                    f"{result['failed']} file(s) failed during sync"
+                    if result["failed"]
+                    else None,
+                    "completed_with_errors" if result["failed"] else "completed",
+                    result["seen"],
+                    result["seen"],
+                    source_id,
+                ),
             )
     except Exception as exc:  # noqa: BLE001
         result["failed"] += 1
+        logger.exception("Google Drive folder sync failed for %s", folder_id)
         with get_connection() as conn:
             conn.execute(
-                "UPDATE drive_sources SET error_count=error_count+1, last_error=? WHERE id=?",
+                """
+                UPDATE drive_sources SET error_count=error_count+1,last_error=?,
+                    last_sync_at=CURRENT_TIMESTAMP,sync_status='failed',
+                    sync_current_file=NULL
+                WHERE id=?
+                """,
                 (str(exc)[:500], source_id),
             )
     return result
+
+
+def _set_source_sync_state(
+    source_id: int,
+    status: str,
+    *,
+    current_file: str | None,
+    total: int,
+    processed: int,
+) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE drive_sources SET sync_status=?,sync_current_file=?,
+                sync_total=?,sync_processed=?
+            WHERE id=?
+            """,
+            (status, current_file, total, processed, source_id),
+        )
 
 
 def _download_and_process(service, source_id: int, item: dict[str, Any]) -> str:
@@ -248,6 +370,8 @@ def _download_and_process(service, source_id: int, item: dict[str, Any]) -> str:
             return "duplicates"
 
     try:
+        with get_connection() as conn:
+            _upsert_drive_file(conn, source_id, item, None, "processing", None)
         local_path = _download_file(service, item)
         file_hash = sha256_file(local_path)
         with get_connection() as conn:

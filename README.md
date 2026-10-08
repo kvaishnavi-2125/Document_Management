@@ -71,7 +71,7 @@ The Flutter app shows a rendered first-page document preview before upload and i
 
 ## Optional Google Drive Setup
 
-Google Drive support is local-first. DocVault reads approved Drive folders, downloads supported files to `data\drive_imports`, and then processes them locally. It does not classify documents in Google Drive.
+Google Drive support is local-first. DocVault downloads supported files from approved Drive folders to `data\drive_imports` and processes them locally. The OAuth consent requests the full Drive file scope because write-back is supported; write-back remains disabled per source unless you explicitly enable it.
 
 1. Install dependencies:
 
@@ -80,15 +80,17 @@ Google Drive support is local-first. DocVault reads approved Drive folders, down
 pip install -r requirements.txt
 ```
 
-2. Create a Google Cloud OAuth client for a desktop app and download the client JSON.
+2. In Google Cloud Console, create/select a project, enable the **Google Drive API**, configure the OAuth consent screen, add your Google account as a test user if the app is in testing, then create an OAuth client ID of type **Desktop app** and download its JSON file.
 3. Save that file as:
 
 ```text
 config\google_credentials.json
 ```
 
-4. Start DocVault and open **Watched folders > Google Drive > Connect Drive**. The browser will ask you to approve Google Drive read-only access.
+4. Start DocVault and open **Watched folders > Google Drive > Connect Drive**. Complete sign-in with the Google account that can access the target folder and approve the requested Drive file access. This app requests full Drive file scope for the optional write-back feature; disabling write-back does not narrow the OAuth scope already granted. Disconnect/revoke access in your Google Account if you want to remove DocVault's authorization.
 5. Paste a Google Drive folder URL or folder ID, click **Add Drive Folder**, then click **Sync**.
+
+The URL can be copied from the Drive folder, for example `https://drive.google.com/drive/folders/FOLDER_ID`. The authenticated account must have access to that folder. The sync reads files from the approved folder and downloads/processes them locally. If write-back is wanted, enable **Drive write-back** on that source only after reviewing the confirmation; processed or approved imports can then be renamed and moved into category subfolders in Drive. New category folders created by DocVault are marked and skipped during recursive imports.
 
 Native Google Docs, Sheets, Slides, and Drawings are exported as PDF before local processing. Supported PDF, image, DOCX, HTML, and TXT files are downloaded directly.
 

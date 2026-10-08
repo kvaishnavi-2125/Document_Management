@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 
 from docvault.agent.cloud.google_drive import (
     add_drive_source,
     connect_google_drive,
     drive_status,
+    queue_drive_sync,
     remove_drive_source,
     sync_drive_sources,
     update_drive_source,
@@ -78,9 +79,12 @@ def remove_source(payload: DriveSourceRemovePayload):
 
 
 @router.post("/sync")
-def sync():
+def sync(background_tasks: BackgroundTasks):
     try:
-        return sync_drive_sources()
+        result = queue_drive_sync()
+        if result["status"] == "queued":
+            background_tasks.add_task(sync_drive_sources)
+        return result
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, str(exc)) from exc
 
