@@ -17,11 +17,40 @@ def watched_folders_path() -> Path:
     return get_settings().database_path.parent / "watched_folders.json"
 
 
+def watch_target_includes_internal_inbox(folder: Path, recursive: bool = False) -> bool:
+    target = folder.resolve(strict=False)
+    inbox = get_settings().inbox_dir.resolve(strict=False)
+    return (
+        target == inbox
+        or inbox in target.parents
+        or (recursive and target in inbox.parents)
+    )
+
+
 def load_watched_folder_records(include_removed: bool = False) -> list[dict[str, Any]]:
     _import_legacy_json_if_needed()
     where = "" if include_removed else "WHERE status != 'removed'"
     with get_connection() as conn:
-        rows = conn.execute(f"SELECT * FROM watched_folders {where} ORDER BY added_at DESC, path ASC").fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM watched_folders {where} ORDER BY added_at DESC, path ASC"
+        ).fetchall()
+        inbox_paths = [
+            str(row["path"])
+            for row in rows
+            if row["status"] != "removed"
+            and watch_target_includes_internal_inbox(
+                Path(str(row["path"])),
+                bool(row["recursive"]),
+            )
+        ]
+        if inbox_paths:
+            conn.executemany(
+                "UPDATE watched_folders SET status='removed' WHERE path=?",
+                [(path,) for path in inbox_paths],
+            )
+            rows = conn.execute(
+                f"SELECT * FROM watched_folders {where} ORDER BY added_at DESC, path ASC"
+            ).fetchall()
     return [row_to_dict(row) or {} for row in rows]
 
 
@@ -32,7 +61,14 @@ def load_watched_folders(enabled_only: bool = True) -> list[Path]:
         if enabled_only and record.get("status") != ENABLED:
             continue
         folder = Path(str(record.get("path", "")))
-        if folder.exists() and folder.is_dir():
+        if (
+            folder.exists()
+            and folder.is_dir()
+            and not watch_target_includes_internal_inbox(
+                folder,
+                bool(record.get("recursive", 0)),
+            )
+        ):
             folders.append(folder)
     return folders
 
@@ -44,19 +80,25 @@ def load_watch_targets() -> list[tuple[Path, bool]]:
         if record.get("status") != ENABLED:
             continue
         folder = Path(str(record.get("path", "")))
-        if folder.exists() and folder.is_dir():
-            targets.append((folder, bool(record.get("recursive", 0))))
-    if targets:
-        return targets
-    if any(record.get("status") in {ENABLED, PAUSED} for record in records):
-        return []
-    return [(get_settings().inbox_dir, False)]
+        recursive = bool(record.get("recursive", 0))
+        if (
+            folder.exists()
+            and folder.is_dir()
+            and not watch_target_includes_internal_inbox(folder, recursive)
+        ):
+            targets.append((folder, recursive))
+    return targets
 
 
 def save_watched_folders(folders: list[Path]) -> None:
+    approved_folders = [
+        folder
+        for folder in _unique_existing_folders(folders)
+        if not watch_target_includes_internal_inbox(folder)
+    ]
     with get_connection() as conn:
         conn.execute("UPDATE watched_folders SET status='removed'")
-        for folder in _unique_existing_folders(folders):
+        for folder in approved_folders:
             conn.execute(
                 """
                 INSERT INTO watched_folders(path,status)
@@ -65,11 +107,13 @@ def save_watched_folders(folders: list[Path]) -> None:
                 """,
                 (str(folder), ENABLED),
             )
-    _write_legacy_json(folders)
+    _write_legacy_json(approved_folders)
 
 
-def add_watched_folder(folder: Path) -> list[Path]:
+def add_watched_folder(folder: Path, recursive: bool = False) -> list[Path]:
     resolved = _validate_folder(folder)
+    if watch_target_includes_internal_inbox(resolved, recursive):
+        raise ValueError("The internal inbox is not monitored; approve another folder instead")
     with get_connection() as conn:
         existing = conn.execute(
             "SELECT path FROM watched_folders WHERE status!='removed' AND path!=?",
@@ -81,11 +125,14 @@ def add_watched_folder(folder: Path) -> list[Path]:
                 raise ValueError("Approved folders must not overlap or contain one another")
         conn.execute(
             """
-            INSERT INTO watched_folders(path,status)
-            VALUES (?,?)
-            ON CONFLICT(path) DO UPDATE SET status='enabled', last_error=NULL
+            INSERT INTO watched_folders(path,status,recursive)
+            VALUES (?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                status='enabled',
+                recursive=excluded.recursive,
+                last_error=NULL
             """,
-            (str(resolved), ENABLED),
+            (str(resolved), ENABLED, int(recursive)),
         )
     _write_legacy_json(load_watched_folders())
     return load_watched_folders()
@@ -139,13 +186,16 @@ def effective_watch_folders() -> list[Path]:
         if record.get("status") != ENABLED:
             continue
         folder = Path(str(record.get("path", "")))
-        if folder.exists() and folder.is_dir():
+        if (
+            folder.exists()
+            and folder.is_dir()
+            and not watch_target_includes_internal_inbox(
+                folder,
+                bool(record.get("recursive", 0)),
+            )
+        ):
             folders.append(folder)
-    if folders:
-        return folders
-    if any(record.get("status") in {ENABLED, PAUSED} for record in records):
-        return []
-    return [get_settings().inbox_dir]
+    return folders
 
 
 def _validate_folder(folder: Path) -> Path:
@@ -177,7 +227,11 @@ def _import_legacy_json_if_needed() -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return
-    folders = _unique_existing_folders([Path(value) for value in data.get("folders", [])])
+    folders = [
+        folder
+        for folder in _unique_existing_folders([Path(value) for value in data.get("folders", [])])
+        if not watch_target_includes_internal_inbox(folder)
+    ]
     if not folders:
         return
     try:
@@ -196,7 +250,16 @@ def _import_legacy_json_if_needed() -> None:
 
 def _write_legacy_json(folders: list[Path]) -> None:
     watched_folders_path().write_text(
-        json.dumps({"folders": [str(folder.resolve()) for folder in folders]}, indent=2),
+        json.dumps(
+            {
+                "folders": [
+                    str(folder.resolve())
+                    for folder in folders
+                    if not watch_target_includes_internal_inbox(folder)
+                ]
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 

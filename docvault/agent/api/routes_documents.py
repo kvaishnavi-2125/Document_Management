@@ -1,21 +1,23 @@
 from __future__ import annotations
 
-from io import BytesIO
+import hashlib
 import logging
 import os
+import tempfile
 import textwrap
-from uuid import uuid4
+from io import BytesIO
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 import fitz
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from starlette.background import BackgroundTask
 
 from docvault.agent.core.audit import write_audit
-from docvault.agent.core.config import get_settings
+from docvault.agent.core.config import get_doc_types, get_settings
 from docvault.agent.core.database import get_connection, row_to_dict
 from docvault.agent.core.hashing import sha256_file
 from docvault.agent.core.protection import (
@@ -25,9 +27,10 @@ from docvault.agent.core.protection import (
     schedule_temporary_cleanup,
 )
 from docvault.agent.core.privacy import contains_aadhaar, mask_sensitive_document_payload
-from docvault.agent.pipeline.preprocess import SUPPORTED_EXTENSIONS, extract_source_text
+from docvault.agent.pipeline.dry_run import preview_organization
 from docvault.agent.pipeline.executor import SELF_WRITTEN_PATHS, revert_document
-from docvault.agent.pipeline.processor import process_document
+from docvault.agent.pipeline.preprocess import SUPPORTED_EXTENSIONS, extract_source_text
+from docvault.agent.pipeline.processor import process_document, validate_destination_path
 from docvault.agent.pipeline.naming import unique_path
 from docvault.agent.pipeline.printing import PRINTABLE_EXTENSIONS, create_authenticated_print_copy
 
@@ -155,6 +158,76 @@ async def preview_upload(file: UploadFile = File(...)):
     return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
+@router.post("/classify")
+async def classify_upload(file: UploadFile = File(...)):
+    if not file.filename:
+        raise HTTPException(400, "No file selected")
+    filename = Path(file.filename.replace("\\", "/")).name
+    extension = Path(filename).suffix.lower()
+    if not filename or "\x00" in filename:
+        raise HTTPException(400, "Invalid filename")
+    if extension not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(400, f"Unsupported file type: {extension}")
+
+    try:
+        content = await file.read(get_settings().max_upload_bytes + 1)
+        if not content:
+            raise HTTPException(400, "The selected document is empty")
+        if len(content) > get_settings().max_upload_bytes:
+            raise HTTPException(413, "Uploaded document exceeds the configured size limit")
+
+        file_hash = hashlib.sha256(content).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="docvault_upload_preview_") as temp_dir:
+            staged_path = Path(temp_dir) / f"upload{extension}"
+            staged_path.write_bytes(content)
+            classification = preview_organization(staged_path)
+
+        with get_connection() as conn:
+            duplicate_row = conn.execute(
+                """
+                SELECT id, current_filename, current_path, document_type
+                FROM documents WHERE sha256=?
+                """,
+                (file_hash,),
+            ).fetchone()
+
+        destination_folders = sorted(
+            {
+                str(rule.get("destination_folder", "Other"))
+                for rule in get_doc_types().values()
+                if isinstance(rule, dict)
+            }
+        )
+        available_document_types = sorted(get_doc_types())
+        duplicate = None
+        if duplicate_row:
+            duplicate = {
+                "document_id": int(duplicate_row["id"]),
+                "filename": duplicate_row["current_filename"],
+                "document_type": duplicate_row["document_type"],
+            }
+        return {
+            "filename": filename,
+            "document_type": classification["document_type"],
+            "confidence": classification["confidence"],
+            "decision": classification["decision"],
+            "proposed_filename": classification["proposed_filename"],
+            "proposed_folder": Path(str(classification["proposed_folder"])).name,
+            "size": classification["size"],
+            "evidence": classification["evidence"],
+            "available_folders": destination_folders,
+            "available_document_types": available_document_types,
+            "duplicate": duplicate,
+        }
+    except HTTPException:
+        raise
+    except (fitz.FileDataError, OSError, ValueError, RuntimeError) as exc:
+        logger.exception("Upload classification failed for %s", filename)
+        raise HTTPException(422, "Could not analyze this document") from exc
+    finally:
+        await file.close()
+
+
 @router.get("")
 def documents():
     with get_connection() as conn:
@@ -163,10 +236,63 @@ def documents():
 
 
 @router.post("/upload")
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(
+    file: UploadFile = File(...),
+    filename: str | None = Form(None),
+    folder: str | None = Form(None),
+    document_type: str | None = Form(None),
+    human_confirmed: bool = Form(False),
+    destination_path: str | None = Form(None),
+):
+    if filename is not None:
+        requested_name = filename.strip()
+        extension = Path(file.filename or "").suffix.lower()
+        supplied_extension = Path(requested_name).suffix.lower()
+        if (
+            not requested_name
+            or "/" in requested_name
+            or "\\" in requested_name
+            or any(ord(character) < 32 or ord(character) == 127 for character in requested_name)
+        ):
+            raise HTTPException(400, "Filename must be a single name without control characters")
+        if supplied_extension and supplied_extension != extension:
+            raise HTTPException(400, "Filename extension must match the uploaded document")
+    if folder is not None:
+        available_folders = {
+            str(rule.get("destination_folder", "Other"))
+            for rule in get_doc_types().values()
+            if isinstance(rule, dict)
+        }
+        if folder not in available_folders:
+            raise HTTPException(400, "Choose one of the available document folders")
+    if document_type is not None and document_type not in get_doc_types():
+        raise HTTPException(400, "Choose one of the available document types")
+
+    selected_destination = None
+    if destination_path is not None:
+        try:
+            selected_destination = validate_destination_path(destination_path)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if human_confirmed and selected_destination is None:
+        raise HTTPException(400, "Choose where to save the confirmed upload")
+
     destination = await _store_upload(file, suppress_watcher=True)
-    document_id = process_document(destination, sha256_file(destination))
-    return {"document_id": document_id, "filename": destination.name, "status": "uploaded"}
+    document_id = process_document(
+        destination,
+        sha256_file(destination),
+        filename_override=filename,
+        folder_override=folder,
+        document_type_override=document_type,
+        human_confirmed=human_confirmed,
+        destination_path_override=selected_destination,
+    )
+    return {
+        "document_id": document_id,
+        "filename": destination.name,
+        "status": "uploaded",
+        "human_confirmed": human_confirmed,
+    }
 
 
 @router.post("/import")

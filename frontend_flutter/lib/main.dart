@@ -117,9 +117,27 @@ class ApiClient {
     return _decode(response);
   }
 
-  Future<Map<String, dynamic>> uploadFile(String filePath) async {
+  Future<Map<String, dynamic>> classifyFile(String filePath) async {
+    final request =
+        http.MultipartRequest('POST', uri('/api/documents/classify'));
+    request.headers.addAll(headers);
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed = await request.send();
+    return _decode(await http.Response.fromStream(streamed));
+  }
+
+  Future<Map<String, dynamic>> uploadFile(
+    String filePath, {
+    required String filename,
+    required String documentType,
+    required String destinationPath,
+  }) async {
     final request = http.MultipartRequest('POST', uri('/api/documents/upload'));
     request.headers.addAll(headers);
+    request.fields['filename'] = filename;
+    request.fields['document_type'] = documentType;
+    request.fields['human_confirmed'] = 'true';
+    request.fields['destination_path'] = destinationPath;
     request.files.add(await http.MultipartFile.fromPath('file', filePath));
     final streamed = await request.send();
     final response = await http.Response.fromStream(streamed);
@@ -195,6 +213,8 @@ class _HomeScreenState extends State<HomeScreen> {
   final searchController = TextEditingController(text: '');
   final questionController = TextEditingController();
   final driveFolderController = TextEditingController();
+  final chatScrollController = ScrollController();
+  final floatingChatScrollController = ScrollController();
 
   bool loading = false;
   String message = 'Connect to DocVault to begin.';
@@ -202,7 +222,6 @@ class _HomeScreenState extends State<HomeScreen> {
   Map<String, dynamic>? dashboardData;
   Map<String, dynamic>? categoryData;
   Map<String, dynamic>? expiryData;
-  Map<String, dynamic>? assistantData;
   Map<String, dynamic>? driveData;
   Map<String, dynamic> emailData = const {};
   List<dynamic> documents = [];
@@ -212,6 +231,9 @@ class _HomeScreenState extends State<HomeScreen> {
   List<dynamic> folderItems = [];
   List<dynamic> driveSources = [];
   List<dynamic> reminderItems = [];
+  final List<Map<String, dynamic>> chatMessages = [];
+  bool assistantBusy = false;
+  bool assistantChatOpen = false;
   int selectedIndex = 0;
   int? selectedDocumentId;
   Map<String, dynamic>? selectedDocument;
@@ -244,6 +266,8 @@ class _HomeScreenState extends State<HomeScreen> {
     searchController.dispose();
     questionController.dispose();
     driveFolderController.dispose();
+    chatScrollController.dispose();
+    floatingChatScrollController.dispose();
     super.dispose();
   }
 
@@ -369,6 +393,93 @@ class _HomeScreenState extends State<HomeScreen> {
         _ => 'Drive sync request submitted.',
       });
     });
+  }
+
+  Future<void> showDriveFileResults(Map<String, dynamic> source) async {
+    final files = (source['recent_files'] as List<dynamic>? ?? [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Drive results · ${source['name'] ?? 'Folder'}'),
+        content: SizedBox(
+          width: 480,
+          child: files.isEmpty
+              ? const Text('No synced file results are available yet.')
+              : ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 420),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: files.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (context, index) {
+                      final file = files[index];
+                      final status = file['status']?.toString() ?? 'unknown';
+                      final matchedFilename =
+                          file['matched_filename']?.toString() ?? '';
+                      final error = file['last_error']?.toString() ?? '';
+                      final detail = switch (status) {
+                        'duplicate' when matchedFilename.isNotEmpty =>
+                          'Same content as $matchedFilename',
+                        'processed' => 'Imported to the DocVault library',
+                        'failed' when error.isNotEmpty => error,
+                        _ => status,
+                      };
+                      return ListTile(
+                        dense: true,
+                        leading: Icon(
+                          status == 'duplicate'
+                              ? Icons.content_copy_rounded
+                              : status == 'failed'
+                                  ? Icons.error_outline_rounded
+                                  : Icons.insert_drive_file_outlined,
+                          color: status == 'duplicate'
+                              ? const Color(0xFFC2410C)
+                              : status == 'failed'
+                                  ? const Color(0xFFB42318)
+                                  : const Color(0xFF475569),
+                        ),
+                        title: Text(
+                          file['name']?.toString() ?? 'Unnamed file',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          detail,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Text(
+                          status == 'duplicate'
+                              ? 'Duplicate'
+                              : status.isEmpty
+                                  ? 'Unknown'
+                                  : status[0].toUpperCase() +
+                                      status.substring(1),
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: status == 'duplicate'
+                                ? const Color(0xFFC2410C)
+                                : status == 'failed'
+                                    ? const Color(0xFFB42318)
+                                    : const Color(0xFF475569),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> setDriveSourceStatus(String folderId, String status) async {
@@ -910,12 +1021,418 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> askDocuments() async {
-    await runTask(() async {
-      final response = await api.postJson('/api/ask', {
-        'question': questionController.text.trim(),
-      });
-      setState(() => assistantData = response);
+    final question = questionController.text.trim();
+    if (question.length < 2 || assistantBusy) return;
+    final history = chatMessages
+        .where((message) =>
+            message['role'] == 'user' || message['role'] == 'assistant')
+        .toList()
+        .reversed
+        .take(8)
+        .toList()
+        .reversed
+        .map((message) => {
+              'role': message['role'],
+              'content': message['content'],
+            })
+        .toList();
+    setState(() {
+      assistantBusy = true;
+      questionController.clear();
+      chatMessages.add({'role': 'user', 'content': question});
     });
+    _scrollChatToEnd();
+    _scrollFloatingChatToEnd();
+    try {
+      final response = await api.postJson('/api/ask', {
+        'question': question,
+        'history': history,
+      });
+      if (!mounted) return;
+      setState(() {
+        chatMessages.add({
+          'role': 'assistant',
+          'content':
+              response['answer']?.toString() ?? 'No answer was returned.',
+          'sources': response['sources'] as List<dynamic>? ?? [],
+          'mode': response['mode'],
+        });
+      });
+    } catch (error) {
+      if (!mounted) return;
+      final rawError = error.toString();
+      final friendlyError = rawError
+              .contains('Local document retrieval is disabled')
+          ? 'The DocVault assistant is turned off. Enable local document search in the backend settings, then restart DocVault.'
+          : 'I couldn’t search your documents just now. Check that DocVault is running and try again.';
+      setState(() {
+        chatMessages.add({
+          'role': 'assistant',
+          'content': friendlyError,
+          'sources': <dynamic>[],
+          'error': true,
+        });
+      });
+    } finally {
+      if (mounted) {
+        setState(() => assistantBusy = false);
+        _scrollChatToEnd();
+        _scrollFloatingChatToEnd();
+      }
+    }
+  }
+
+  void _scrollChatToEnd() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (chatScrollController.hasClients) {
+        chatScrollController.animateTo(
+          chatScrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  void _scrollFloatingChatToEnd() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (floatingChatScrollController.hasClients) {
+        floatingChatScrollController.animateTo(
+          floatingChatScrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  void clearChat() {
+    setState(chatMessages.clear);
+  }
+
+  Widget floatingAssistant() {
+    final screenSize = MediaQuery.sizeOf(context);
+    final panelWidth = (screenSize.width - 32).clamp(300.0, 410.0).toDouble();
+    final panelHeight =
+        (screenSize.height - 120).clamp(360.0, 560.0).toDouble();
+    return Positioned(
+      right: 20,
+      bottom: 20,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (assistantChatOpen) ...[
+            SizedBox(
+              width: panelWidth,
+              height: panelHeight,
+              child: _floatingAssistantPanel(),
+            ),
+            const SizedBox(height: 14),
+          ],
+          Material(
+            elevation: 8,
+            shadowColor: const Color(0x553B5BDB),
+            color: const Color(0xFF0758D4),
+            borderRadius: BorderRadius.circular(18),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: () => setState(() {
+                assistantChatOpen = !assistantChatOpen;
+                if (assistantChatOpen) _scrollFloatingChatToEnd();
+              }),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 17, vertical: 12),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: const BoxDecoration(
+                        color: Colors.white,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.smart_toy_rounded,
+                        color: Color(0xFF0758D4),
+                        size: 23,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    const Text(
+                      'Ask DocVault',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      assistantChatOpen
+                          ? Icons.keyboard_arrow_down_rounded
+                          : Icons.arrow_outward_rounded,
+                      color: Colors.white,
+                      size: 18,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _floatingAssistantPanel() {
+    return Material(
+      elevation: 18,
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          Container(
+            padding: const EdgeInsets.fromLTRB(16, 13, 10, 13),
+            color: const Color(0xFF0758D4),
+            child: Row(
+              children: [
+                const Icon(Icons.smart_toy_rounded, color: Colors.white),
+                const SizedBox(width: 9),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Ask DocVault',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w800,
+                          fontSize: 15,
+                        ),
+                      ),
+                      Text(
+                        'Answers from your documents',
+                        style:
+                            TextStyle(color: Color(0xFFDCE8FF), fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'New chat',
+                  onPressed:
+                      assistantBusy || chatMessages.isEmpty ? null : clearChat,
+                  icon: const Icon(Icons.add_comment_outlined,
+                      color: Colors.white, size: 20),
+                ),
+                IconButton(
+                  tooltip: 'Close chat',
+                  onPressed: () => setState(() => assistantChatOpen = false),
+                  icon: const Icon(Icons.close_rounded,
+                      color: Colors.white, size: 20),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: chatMessages.isEmpty
+                ? const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.forum_outlined,
+                              size: 38, color: Color(0xFF64748B)),
+                          SizedBox(height: 12),
+                          Text(
+                            'Hi! Ask me a question about your documents.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          SizedBox(height: 6),
+                          Text(
+                            'I’ll search your local document text and show the sources I used.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                color: Color(0xFF64748B), fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    controller: floatingChatScrollController,
+                    padding: const EdgeInsets.all(12),
+                    itemCount: chatMessages.length + (assistantBusy ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      if (index == chatMessages.length) {
+                        return const Padding(
+                          padding: EdgeInsets.all(10),
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                width: 14,
+                                height: 14,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2),
+                              ),
+                              SizedBox(width: 8),
+                              Text('Searching documents…',
+                                  style: TextStyle(fontSize: 12)),
+                            ],
+                          ),
+                        );
+                      }
+                      final item = chatMessages[index];
+                      final isUser = item['role'] == 'user';
+                      final sources = item['sources'] as List<dynamic>? ?? [];
+                      return Align(
+                        alignment: isUser
+                            ? Alignment.centerRight
+                            : Alignment.centerLeft,
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 330),
+                          margin: const EdgeInsets.symmetric(vertical: 5),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: isUser
+                                ? const Color(0xFFE8EEFF)
+                                : const Color(0xFFF3F6FA),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              SelectableText(
+                                item['content']?.toString() ?? '',
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                              for (final sourceValue in sources)
+                                if (sourceValue is Map<String, dynamic>)
+                                  Container(
+                                    width: double.infinity,
+                                    margin: const EdgeInsets.only(top: 8),
+                                    padding: const EdgeInsets.all(8),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(
+                                          color: const Color(0xFFE2E8F0)),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '[${sourceValue['document_id']}] ${sourceValue['filename'] ?? 'Document'}',
+                                          style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700),
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          sourceValue['excerpt']?.toString() ??
+                                              '',
+                                          maxLines: 5,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 11),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.all(10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: questionController,
+                    enabled: !assistantBusy,
+                    minLines: 1,
+                    maxLines: 3,
+                    maxLength: 500,
+                    onSubmitted: (_) => askDocuments(),
+                    decoration: InputDecoration(
+                      hintText: 'Ask about your documents…',
+                      counterText: '',
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 11),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  tooltip: 'Send question',
+                  onPressed: assistantBusy ? null : askDocuments,
+                  icon: const Icon(Icons.send_rounded, size: 19),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<T> _withProgressDialog<T>({
+    required String title,
+    required String message,
+    required Future<T> Function() task,
+  }) async {
+    final dialog = showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        content: Row(
+          children: [
+            const SizedBox(
+              width: 28,
+              height: 28,
+              child: CircularProgressIndicator(strokeWidth: 3),
+            ),
+            const SizedBox(width: 18),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title,
+                      style: const TextStyle(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 5),
+                  Text(message),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    try {
+      return await task();
+    } finally {
+      if (mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        await dialog;
+      }
+    }
   }
 
   Future<void> uploadDocument() async {
@@ -939,81 +1456,262 @@ class _HomeScreenState extends State<HomeScreen> {
     if (path == null) return;
     if (!mounted) return;
     final filename = File(path).uri.pathSegments.last;
-    final previewFuture = api.previewFile(path);
-    final shouldUpload = await showDialog<bool>(
-      context: context,
-      builder: (context) => FutureBuilder<Uint8List>(
-        future: previewFuture,
-        builder: (context, snapshot) => AlertDialog(
-          title: const Text('Preview document'),
-          content: SizedBox(
-            width: 460,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Preview'),
-                const SizedBox(height: 8),
-                Container(
-                  height: 220,
-                  width: double.infinity,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFF8FAFC),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFE2E8F0)),
-                  ),
-                  child: switch (snapshot.connectionState) {
-                    ConnectionState.waiting =>
-                      const CircularProgressIndicator(),
-                    _ when snapshot.hasError => Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Text(
-                          'Preview unavailable: ${snapshot.error}',
-                          style: const TextStyle(color: Color(0xFFB42318)),
+    await runTask(() async {
+      final classification = await _withProgressDialog(
+        title: 'Reading your document',
+        message:
+            'DocVault is identifying the document type. This may take a moment.',
+        task: () => api.classifyFile(path),
+      );
+      if (!mounted) return;
+      final duplicate = classification['duplicate'];
+      if (duplicate is Map<String, dynamic>) {
+        final openExisting = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('This document is already in DocVault'),
+            content: Text(
+              '${duplicate['filename'] ?? filename} is already stored. '
+              'DocVault won’t add a second copy.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('Close'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('Open existing'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return;
+        if (openExisting == true) {
+          await refreshAll(silent: true);
+          if (!mounted) return;
+          setState(() => selectedIndex = 1);
+          await selectDocument(duplicate['document_id'] as int);
+          if (!mounted) return;
+          setMessage('Opened the existing document.');
+        }
+        return;
+      }
+
+      final suggestedFilename =
+          classification['proposed_filename']?.toString() ?? filename;
+      final availableDocumentTypes =
+          (classification['available_document_types'] as List<dynamic>? ?? [])
+              .map((value) => value.toString())
+              .toList();
+      var selectedDocumentType = classification['document_type']?.toString();
+      if (!availableDocumentTypes.contains(selectedDocumentType)) {
+        selectedDocumentType = availableDocumentTypes.isEmpty
+            ? null
+            : availableDocumentTypes.first;
+      }
+      final matchedSignals =
+          (classification['evidence'] as List<dynamic>? ?? [])
+              .map((value) => value.toString())
+              .map(
+                (value) => value.replaceFirst(
+                  RegExp(
+                      r'^(keyword|regex|fields|validated|size|learned_keyword):'),
+                  '',
+                ),
+              )
+              .toList();
+      final filenameController = TextEditingController(text: suggestedFilename);
+      var selectedLocation = '';
+      final previewFuture = api.previewFile(path);
+      Map<String, String>? selectedMetadata;
+      try {
+        selectedMetadata = await showDialog<Map<String, String>>(
+          context: context,
+          builder: (dialogContext) => StatefulBuilder(
+            builder: (context, setDialogState) => AlertDialog(
+              title: const Text('Review before saving'),
+              content: SizedBox(
+                width: 480,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      FutureBuilder<Uint8List>(
+                        future: previewFuture,
+                        builder: (context, snapshot) => Container(
+                          height: 210,
+                          width: double.infinity,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: const Color(0xFFE2E8F0),
+                            ),
+                          ),
+                          child: switch (snapshot.connectionState) {
+                            ConnectionState.waiting =>
+                              const CircularProgressIndicator(),
+                            _ when snapshot.hasError => const Padding(
+                                padding: EdgeInsets.all(16),
+                                child: Text(
+                                  'A preview could not be created, but you can still review the filing details.',
+                                  textAlign: TextAlign.center,
+                                ),
+                              ),
+                            _ when snapshot.hasData => Image.memory(
+                                snapshot.data!,
+                                fit: BoxFit.contain,
+                                errorBuilder: (_, __, ___) => const Text(
+                                  'Could not display the preview.',
+                                ),
+                              ),
+                            _ => const Text('No preview available.'),
+                          },
                         ),
                       ),
-                    _ when snapshot.hasData => Image.memory(
-                        snapshot.data!,
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, __, ___) => const Text(
-                            'Could not display the document preview.'),
+                      const SizedBox(height: 16),
+                      Text(
+                        'Automatic classifier confidence: ${(((classification['confidence'] as num?)?.toDouble() ?? 0) * 100).round()}%',
+                        style: const TextStyle(
+                          color: Color(0xFF64748B),
+                          fontSize: 12,
+                        ),
                       ),
-                    _ => const Text('No preview available.'),
-                  },
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        initialValue: selectedDocumentType,
+                        decoration: const InputDecoration(
+                          labelText: 'Document type',
+                          helperText:
+                              'Confirm or correct DocVault’s suggestion. Saving confirms your choice.',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: availableDocumentTypes
+                            .map(
+                              (type) => DropdownMenuItem(
+                                value: type,
+                                child: Text(type.replaceAll('_', ' ')),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: availableDocumentTypes.isEmpty
+                            ? null
+                            : (value) => setDialogState(
+                                  () => selectedDocumentType = value,
+                                ),
+                      ),
+                      if (matchedSignals.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          'Matched: ${matchedSignals.join(', ')}',
+                          style: const TextStyle(
+                            color: Color(0xFF64748B),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 14),
+                      const Text(
+                        'Saving confirms the selected type and filing location. This upload will not be sent to a second review queue.',
+                        style: TextStyle(
+                          color: Color(0xFF475569),
+                          fontSize: 12,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: filenameController,
+                        onChanged: (_) => setDialogState(() {}),
+                        decoration: const InputDecoration(
+                          labelText: 'File name',
+                          helperText: 'The original file extension is kept.',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final path =
+                              await FilePicker.platform.getDirectoryPath(
+                            dialogTitle: 'Choose where to save this document',
+                          );
+                          if (path != null) {
+                            setDialogState(() => selectedLocation = path);
+                          }
+                        },
+                        icon: const Icon(Icons.folder_open_outlined),
+                        label: Text(
+                          selectedLocation.isEmpty
+                              ? 'Choose save location'
+                              : 'Change save location',
+                        ),
+                      ),
+                      if (selectedLocation.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        SelectableText(
+                          selectedLocation,
+                          style: const TextStyle(
+                            color: Color(0xFF475569),
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 6),
+                      const Text(
+                        'DocVault will save the file directly in this folder, not in its organized folder.',
+                        style: TextStyle(
+                          color: Color(0xFF64748B),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 14),
-                const Text('Filename',
-                    style: TextStyle(fontWeight: FontWeight.w600)),
-                const SizedBox(height: 4),
-                Text(filename),
-                const SizedBox(height: 8),
-                const Text(
-                  'DocVault will identify the document category after upload.',
-                  style: TextStyle(color: Color(0xFF64748B), fontSize: 12),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: selectedLocation.isEmpty ||
+                          selectedDocumentType == null ||
+                          filenameController.text.trim().isEmpty
+                      ? null
+                      : () => Navigator.pop(dialogContext, {
+                            'filename': filenameController.text.trim(),
+                            'document_type': selectedDocumentType!,
+                            'destination_path': selectedLocation,
+                          }),
+                  child: const Text('Confirm & save'),
                 ),
               ],
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed:
-                  snapshot.hasData ? () => Navigator.pop(context, true) : null,
-              child: const Text('Save & Process'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (shouldUpload != true) return;
-    await runTask(() async {
-      await api.uploadFile(path);
-      await refreshAll(silent: true);
-      setMessage('Document uploaded and processed.');
+        );
+      } finally {
+        filenameController.dispose();
+      }
+      final metadata = selectedMetadata;
+      if (metadata == null) return;
+
+      await _withProgressDialog(
+        title: 'Saving your document',
+        message: 'DocVault is saving it to ${metadata['destination_path']}.',
+        task: () async {
+          await api.uploadFile(
+            path,
+            filename: metadata['filename']!,
+            documentType: metadata['document_type']!,
+            destinationPath: metadata['destination_path']!,
+          );
+          await refreshAll(silent: true);
+        },
+      );
+      setMessage('Document saved to ${metadata['destination_path']}.');
     });
   }
 
@@ -1139,8 +1837,9 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _navigationItem(String label, IconData icon, int page) {
-    final selected =
-        page == 9 ? ![0, 1, 4].contains(selectedIndex) : selectedIndex == page;
+    final selected = page == 9
+        ? ![0, 1, 3, 4].contains(selectedIndex)
+        : selectedIndex == page;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
       child: Material(
@@ -1166,107 +1865,121 @@ class _HomeScreenState extends State<HomeScreen> {
     return Scaffold(
       backgroundColor: const Color(0xFFF7F8FC),
       body: SafeArea(
-        child: Row(
+        child: Stack(
           children: [
-            Container(
-              width: 210,
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                border: Border(right: BorderSide(color: Color(0xFFE8EAF1))),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(22, 23, 18, 24),
-                    child: Row(
-                      children: [
-                        Icon(Icons.shield_outlined,
-                            color: Color(0xFF4F46E5), size: 27),
-                        SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            'DocVault',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                fontSize: 19, fontWeight: FontWeight.w800),
-                          ),
-                        ),
-                      ],
-                    ),
+            Row(
+              children: [
+                Container(
+                  width: 210,
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    border: Border(right: BorderSide(color: Color(0xFFE8EAF1))),
                   ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 22),
-                    child: Text('WORKSPACE',
-                        style: TextStyle(
-                            fontSize: 10,
-                            letterSpacing: 1.2,
-                            color: Colors.grey[500],
-                            fontWeight: FontWeight.w800)),
-                  ),
-                  const SizedBox(height: 8),
-                  _navigationItem('Home', Icons.home_outlined, 0),
-                  _navigationItem('Documents', Icons.description_outlined, 1),
-                  _navigationItem('Review', Icons.fact_check_outlined, 4),
-                  _navigationItem('More tools', Icons.grid_view_rounded, 9),
-                  const Spacer(),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.circle,
-                          size: 9,
-                          color: status == null
-                              ? const Color(0xFF94A3B8)
-                              : const Color(0xFF16A34A),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(22, 23, 18, 24),
+                        child: Row(
+                          children: [
+                            ClipRRect(
+                              borderRadius:
+                                  const BorderRadius.all(Radius.circular(8)),
+                              child: Image.asset(
+                                'assets/docvault_icon.png',
+                                width: 30,
+                                height: 30,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              child: Text(
+                                'DocVault',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 19, fontWeight: FontWeight.w800),
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            status == null
-                                ? 'Not connected'
-                                : 'Connected locally',
-                            style: TextStyle(
-                                fontSize: 12, color: Colors.grey[700]),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: Column(
-                children: [
-                  header(),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(26, 22, 26, 22),
-                      child: IndexedStack(
-                        index: selectedIndex,
-                        children: [
-                          dashboardPage(),
-                          documentsPage(),
-                          categoriesPage(),
-                          foldersPage(),
-                          reviewPage(),
-                          searchPage(),
-                          expiryPage(),
-                          activityPage(),
-                          settingsPage(),
-                          morePage(),
-                          remindersPage(),
-                          assistantPage(),
-                        ],
                       ),
-                    ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 22),
+                        child: Text('WORKSPACE',
+                            style: TextStyle(
+                                fontSize: 10,
+                                letterSpacing: 1.2,
+                                color: Colors.grey[500],
+                                fontWeight: FontWeight.w800)),
+                      ),
+                      const SizedBox(height: 8),
+                      _navigationItem('Home', Icons.home_outlined, 0),
+                      _navigationItem(
+                          'My documents', Icons.description_outlined, 1),
+                      _navigationItem(
+                          'Needs review', Icons.fact_check_outlined, 4),
+                      _navigationItem('Folders', Icons.folder_open_outlined, 3),
+                      _navigationItem('More', Icons.grid_view_rounded, 9),
+                      const Spacer(),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.circle,
+                              size: 9,
+                              color: status == null
+                                  ? const Color(0xFF94A3B8)
+                                  : const Color(0xFF16A34A),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                status == null
+                                    ? 'Not connected'
+                                    : 'Connected locally',
+                                style: TextStyle(
+                                    fontSize: 12, color: Colors.grey[700]),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+                Expanded(
+                  child: Column(
+                    children: [
+                      header(),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(26, 22, 26, 22),
+                          child: IndexedStack(
+                            index: selectedIndex,
+                            children: [
+                              dashboardPage(),
+                              documentsPage(),
+                              categoriesPage(),
+                              foldersPage(),
+                              reviewPage(),
+                              searchPage(),
+                              expiryPage(),
+                              activityPage(),
+                              settingsPage(),
+                              morePage(),
+                              remindersPage(),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
+            floatingAssistant(),
           ],
         ),
       ),
@@ -1327,8 +2040,7 @@ class _HomeScreenState extends State<HomeScreen> {
         7 => 'Activity',
         8 => 'Settings',
         10 => 'Reminders',
-        11 => 'Ask your documents',
-        _ => 'More tools',
+        _ => 'More',
       };
 
   Widget dashboardPage() {
@@ -1495,45 +2207,21 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget morePage() {
     final tools = [
       (
-        'Watched folders',
-        'Choose where DocVault looks for documents',
-        Icons.folder_open_outlined,
-        3
-      ),
-      (
-        'Search',
-        'Find documents by name or recognized content',
-        Icons.search_rounded,
-        5
-      ),
-      (
         'Categories',
-        'Browse document types and tags',
+        'See how your documents are grouped',
         Icons.category_outlined,
         2
       ),
       (
-        'Expiry tracking',
-        'See documents with upcoming expiry dates',
+        'Expiry & reminders',
+        'Check expiry dates and upcoming reminders',
         Icons.event_available_outlined,
         6
       ),
-      (
-        'Expiry reminders',
-        'Review reminders stored on this computer',
-        Icons.notifications_active_outlined,
-        10
-      ),
-      (
-        'Ask your documents',
-        'Search local OCR excerpts with source citations',
-        Icons.question_answer_outlined,
-        11
-      ),
-      ('Activity', 'View recent processing history', Icons.history_rounded, 7),
+      ('Activity', 'See what DocVault has done', Icons.history_rounded, 7),
       (
         'Settings',
-        'Connection and workspace information',
+        'Connections, privacy and email options',
         Icons.settings_outlined,
         8
       ),
@@ -1545,39 +2233,85 @@ class _HomeScreenState extends State<HomeScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Optional tools are here when you need them.',
-                style: TextStyle(color: Colors.grey[600])),
+            const Text(
+              'More ways to manage your documents',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+            ),
             const SizedBox(height: 18),
             Align(
               alignment: Alignment.centerLeft,
               child: OutlinedButton.icon(
                 onPressed: loading ? null : exportMetadata,
                 icon: const Icon(Icons.download_outlined),
-                label: const Text('Export metadata CSV'),
+                label: const Text('Export document list'),
               ),
             ),
             const SizedBox(height: 12),
             Expanded(
-              child: ListView.separated(
-                itemCount: tools.length,
-                separatorBuilder: (_, __) =>
-                    const Divider(height: 1, indent: 54),
-                itemBuilder: (context, index) {
-                  final (title, description, icon, page) = tools[index];
-                  return ListTile(
-                    contentPadding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    leading: Icon(icon, color: const Color(0xFF4F46E5)),
-                    title: Text(title,
-                        style: const TextStyle(fontWeight: FontWeight.w700)),
-                    subtitle: Text(description),
-                    trailing: const Icon(Icons.chevron_right_rounded),
-                    onTap: () => setState(() => selectedIndex = page),
-                  );
-                },
+              child: GridView.count(
+                crossAxisCount: 2,
+                crossAxisSpacing: 14,
+                mainAxisSpacing: 14,
+                childAspectRatio: 2.25,
+                children: [
+                  for (final (title, description, icon, page) in tools)
+                    _toolCard(title, description, icon, page),
+                ],
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _toolCard(String title, String description, IconData icon, int page) {
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () => setState(() => selectedIndex = page),
+        child: Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEFF2FF),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Icon(icon, color: const Color(0xFF4F46E5)),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title,
+                        style: const TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 4),
+                    Text(description,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style:
+                            TextStyle(fontSize: 12, color: Colors.grey[600])),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Icon(Icons.arrow_forward_rounded,
+                  size: 18, color: Color(0xFF64748B)),
+            ],
+          ),
         ),
       ),
     );
@@ -1598,19 +2332,13 @@ class _HomeScreenState extends State<HomeScreen> {
             OutlinedButton.icon(
               onPressed: loading ? null : importMultipleDocuments,
               icon: const Icon(Icons.library_add_outlined),
-              label: const Text('Import multiple'),
+              label: const Text('Import files'),
             ),
             const SizedBox(width: 10),
             OutlinedButton.icon(
               onPressed: loading ? null : processInbox,
               icon: const Icon(Icons.play_arrow_rounded),
-              label: const Text('Process inbox'),
-            ),
-            const SizedBox(width: 10),
-            OutlinedButton.icon(
-              onPressed: loading ? null : pickFolder,
-              icon: const Icon(Icons.create_new_folder_outlined),
-              label: const Text('Choose folder'),
+              label: const Text('Process new files'),
             ),
             const Spacer(),
             SizedBox(
@@ -1945,7 +2673,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (driveSources.isNotEmpty) ...[
             const SizedBox(height: 12),
             SizedBox(
-              height: 300,
+              height: 340,
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
                 itemCount: driveSources.length,
@@ -2078,6 +2806,20 @@ class _HomeScreenState extends State<HomeScreen> {
                                 const Color(0xFFB42318)),
                           ],
                         ),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton.icon(
+                            onPressed: () => showDriveFileResults(source),
+                            icon: const Icon(Icons.receipt_long_outlined,
+                                size: 16),
+                            label: const Text('View file results'),
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 4),
+                            ),
+                          ),
+                        ),
                         Row(
                           children: [
                             Expanded(
@@ -2201,13 +2943,26 @@ class _HomeScreenState extends State<HomeScreen> {
     final expiringDocs = data['documents'] as List<dynamic>? ?? [];
     return Column(
       children: [
-        Align(
-          alignment: Alignment.centerRight,
-          child: OutlinedButton.icon(
-            onPressed: loading ? null : createExpiryReminders,
-            icon: const Icon(Icons.notifications_active_outlined),
-            label: const Text('Create reminders'),
-          ),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'We’ll show documents with dates coming up soon.',
+                style: TextStyle(color: Color(0xFF64748B)),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () => setState(() => selectedIndex = 10),
+              icon: const Icon(Icons.notifications_none_rounded),
+              label: Text('View reminders (${reminderItems.length})'),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: loading ? null : createExpiryReminders,
+              icon: const Icon(Icons.add_alert_outlined),
+              label: const Text('Create reminders'),
+            ),
+          ],
         ),
         const SizedBox(height: 12),
         Row(
@@ -2275,59 +3030,176 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget assistantPage() {
-    final response = assistantData;
-    final sources = response?['sources'] as List<dynamic>? ?? [];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Expanded(
           child: _simplePanel(
-            title: 'Ask your documents',
+            title: 'Document assistant',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                    'Searches your local OCR index and returns cited excerpts. No external AI service is used. Enable it in the backend environment to use this tool.'),
-                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Answers are grounded in locally indexed document text and include source excerpts. '
+                        'Enable DOCVAULT_LOCAL_ASSISTANT_ENABLED in the backend; optional generated answers '
+                        'require a local Ollama model and DOCVAULT_LOCAL_GENERATION_ENABLED.',
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: assistantBusy || chatMessages.isEmpty
+                          ? null
+                          : clearChat,
+                      icon: const Icon(Icons.delete_sweep_outlined),
+                      label: const Text('New chat'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: chatMessages.isEmpty
+                      ? const Center(
+                          child: Text(
+                            'Ask something about your processed documents.\n'
+                            'For example: “When does my passport expire?”',
+                            textAlign: TextAlign.center,
+                          ),
+                        )
+                      : ListView.builder(
+                          controller: chatScrollController,
+                          itemCount:
+                              chatMessages.length + (assistantBusy ? 1 : 0),
+                          itemBuilder: (context, index) {
+                            if (index == chatMessages.length) {
+                              return const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: Row(
+                                  children: [
+                                    SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2),
+                                    ),
+                                    SizedBox(width: 10),
+                                    Text('Searching your documents…'),
+                                  ],
+                                ),
+                              );
+                            }
+                            final item = chatMessages[index];
+                            final isUser = item['role'] == 'user';
+                            final sources =
+                                item['sources'] as List<dynamic>? ?? [];
+                            return Align(
+                              alignment: isUser
+                                  ? Alignment.centerRight
+                                  : Alignment.centerLeft,
+                              child: Container(
+                                constraints:
+                                    const BoxConstraints(maxWidth: 760),
+                                margin: const EdgeInsets.symmetric(vertical: 6),
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: isUser
+                                      ? const Color(0xFFE8EAFE)
+                                      : Colors.white,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: item['error'] == true
+                                        ? const Color(0xFFFECACA)
+                                        : const Color(0xFFE5E7EB),
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      isUser ? 'You' : 'DocVault',
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w800),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    SelectableText(
+                                      item['content']?.toString() ?? '',
+                                    ),
+                                    if (sources.isNotEmpty) ...[
+                                      const SizedBox(height: 12),
+                                      const Text(
+                                        'Sources',
+                                        style: TextStyle(
+                                            fontWeight: FontWeight.w800),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      for (final sourceValue in sources)
+                                        if (sourceValue is Map<String, dynamic>)
+                                          Padding(
+                                            padding:
+                                                const EdgeInsets.only(top: 6),
+                                            child: Container(
+                                              width: double.infinity,
+                                              padding: const EdgeInsets.all(10),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xFFF8FAFC),
+                                                borderRadius:
+                                                    BorderRadius.circular(9),
+                                              ),
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    '[${sourceValue['document_id']}] '
+                                                    '${sourceValue['filename'] ?? 'Document'}',
+                                                    style: const TextStyle(
+                                                        fontWeight:
+                                                            FontWeight.w700),
+                                                  ),
+                                                  const SizedBox(height: 3),
+                                                  Text(
+                                                    sourceValue['excerpt']
+                                                            ?.toString() ??
+                                                        '',
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+                const SizedBox(height: 10),
                 Row(
                   children: [
                     Expanded(
                       child: TextField(
                         controller: questionController,
+                        minLines: 1,
+                        maxLines: 4,
+                        maxLength: 500,
                         onSubmitted: (_) => askDocuments(),
                         decoration: const InputDecoration(
-                          hintText:
-                              'What does my passport say about nationality?',
+                          hintText: 'Ask a question about your documents…',
+                          counterText: '',
                           border: OutlineInputBorder(),
                         ),
                       ),
                     ),
                     const SizedBox(width: 10),
-                    FilledButton(
-                      onPressed: loading ? null : askDocuments,
-                      child: const Text('Search'),
+                    FilledButton.icon(
+                      onPressed: assistantBusy ? null : askDocuments,
+                      icon: const Icon(Icons.send_rounded),
+                      label: const Text('Ask'),
                     ),
                   ],
                 ),
-                if (response != null) ...[
-                  const SizedBox(height: 16),
-                  Text(response['answer']?.toString() ?? ''),
-                  const SizedBox(height: 10),
-                  Expanded(
-                    child: ListView.separated(
-                      itemCount: sources.length,
-                      separatorBuilder: (_, __) => const Divider(),
-                      itemBuilder: (context, index) {
-                        final source = sources[index] as Map<String, dynamic>;
-                        return ListTile(
-                          title: Text(
-                              '${source['filename'] ?? 'Document'} · #${source['document_id']}'),
-                          subtitle: Text(source['excerpt']?.toString() ?? ''),
-                        );
-                      },
-                    ),
-                  ),
-                ],
               ],
             ),
           ),
@@ -2341,65 +3213,62 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget settingsPage() {
-    return Row(
-      children: [
-        Expanded(child: foldersPage()),
-        const SizedBox(width: 16),
-        Expanded(
-          child: _simplePanel(
-            title: 'System Settings',
-            child: ListView(
-              children: [
-                _settingsTile('Backend URL', baseUrlController.text),
-                _settingsTile('Authentication', 'Token based local access'),
-                _settingsTile(
-                    'Processing', 'Local OCR, classification, review queue'),
-                _settingsTile('Privacy',
-                    'Documents and credentials encrypted with Windows DPAPI'),
-                _settingsTile(
-                    'Auto refresh', 'Every 6 seconds while connected'),
-                const Divider(),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Email delivery and intake'),
-                  subtitle: Text(emailData['configured'] == true
-                      ? 'Configured · IMAP ${emailData['imap_enabled'] == true ? 'enabled' : 'disabled'}'
-                      : 'Not configured'),
-                  trailing: OutlinedButton(
-                    onPressed: configureEmail,
-                    child: const Text('Configure'),
+    return Align(
+      alignment: Alignment.topLeft,
+      child: SizedBox(
+        width: 820,
+        child: _simplePanel(
+          title: 'Settings & connections',
+          child: ListView(
+            children: [
+              _settingsTile('Connected service', baseUrlController.text),
+              _settingsTile(
+                  'Access protection', 'Private, token-protected access'),
+              _settingsTile('How files are handled',
+                  'Text recognition and sorting happen on this computer'),
+              _settingsTile('Privacy',
+                  'Files and credentials are protected for this Windows account'),
+              const Divider(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Email import and sending'),
+                subtitle: Text(emailData['configured'] == true
+                    ? 'Set up · email import ${emailData['imap_enabled'] == true ? 'on' : 'off'}'
+                    : 'Not configured'),
+                trailing: OutlinedButton(
+                  onPressed: configureEmail,
+                  child: const Text('Set up'),
+                ),
+              ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed:
+                        emailData['configured'] == true ? testEmail : null,
+                    icon: const Icon(Icons.wifi_tethering_outlined),
+                    label: const Text('Check email connection'),
                   ),
-                ),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed:
-                          emailData['configured'] == true ? testEmail : null,
-                      icon: const Icon(Icons.wifi_tethering_outlined),
-                      label: const Text('Test SMTP'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: emailData['imap_enabled'] == true
-                          ? syncEmailIntake
-                          : null,
-                      icon: const Icon(Icons.move_to_inbox_outlined),
-                      label: const Text('Sync email intake'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed:
-                          emailData['configured'] == true ? addEmailRule : null,
-                      icon: const Icon(Icons.rule_outlined),
-                      label: const Text('Add auto-email rule'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
+                  OutlinedButton.icon(
+                    onPressed: emailData['imap_enabled'] == true
+                        ? syncEmailIntake
+                        : null,
+                    icon: const Icon(Icons.move_to_inbox_outlined),
+                    label: const Text('Check for email documents'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed:
+                        emailData['configured'] == true ? addEmailRule : null,
+                    icon: const Icon(Icons.rule_outlined),
+                    label: const Text('Add an email rule'),
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
-      ],
+      ),
     );
   }
 
@@ -2613,6 +3482,8 @@ class _HomeScreenState extends State<HomeScreen> {
               'Document';
           final documentType = row['document_type']?.toString() ?? 'other';
           final statusText = row['status']?.toString() ?? '-';
+          final displayStatus =
+              statusText == 'approved' ? 'confirmed by you' : statusText;
           final confidence =
               row['classification_confidence'] ?? row['confidence'] ?? 0;
           final decision = row['decision']?.toString() ?? '';
@@ -2650,7 +3521,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   color: Color(0xFF111827))),
                           const SizedBox(height: 4),
                           Text(
-                            '$documentType · $statusText · confidence $confidence',
+                            '$documentType · $displayStatus · classifier confidence $confidence',
                             style: TextStyle(
                                 color: Colors.grey[600], fontSize: 12),
                           ),
@@ -2723,7 +3594,13 @@ class _HomeScreenState extends State<HomeScreen> {
               runSpacing: 8,
               children: [
                 Chip(label: Text(doc['document_type']?.toString() ?? 'other')),
-                Chip(label: Text(doc['status']?.toString() ?? '-')),
+                Chip(
+                  label: Text(
+                    doc['status'] == 'approved'
+                        ? 'confirmed by you'
+                        : doc['status']?.toString() ?? '-',
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 18),
@@ -2898,12 +3775,14 @@ class _HomeScreenState extends State<HomeScreen> {
     final label = switch (status) {
       'processing' => 'PROCESSING',
       'failed' => 'FAILED',
+      'approved' || 'corrected' => 'CONFIRMED',
       _ => decision.isEmpty ? 'UNCLASSIFIED' : decision.toUpperCase(),
     };
     final color = switch (label) {
       'GREEN' => const Color(0xFF18864B),
       'YELLOW' => const Color(0xFFA66F00),
       'RED' => const Color(0xFFB42318),
+      'CONFIRMED' => const Color(0xFF0F766E),
       _ => const Color(0xFF64748B),
     };
 

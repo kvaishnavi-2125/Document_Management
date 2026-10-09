@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -161,3 +162,76 @@ def test_drive_sync_persists_per_source_progress(
     assert source["sync_status"] == "completed"
     assert source["sync_total"] == source["sync_processed"] == 2
     assert source["sync_current_file"] is None
+
+
+def test_drive_marks_same_content_with_different_name_as_duplicate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "drive-duplicates.db"
+    database.init_db(db_path)
+    payload = b"same document contents"
+    file_hash = hashlib.sha256(payload).hexdigest()
+    with database.get_connection(db_path) as conn:
+        source_id = conn.execute(
+            "INSERT INTO drive_sources(folder_id,name) VALUES (?,?)",
+            ("source-folder", "Source"),
+        ).lastrowid
+        document_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,
+                document_type,status
+            ) VALUES (?,?,?,?,?,?,?)
+            """,
+            (
+                "original-name.pdf",
+                "library-document.pdf",
+                "original-name.pdf",
+                "library-document.pdf",
+                file_hash,
+                "private_document",
+                "processed",
+            ),
+        ).lastrowid
+
+    downloaded_file = tmp_path / "renamed-copy.pdf"
+    downloaded_file.write_bytes(payload)
+    monkeypatch.setattr(
+        google_drive,
+        "get_connection",
+        lambda: database.get_connection(db_path),
+    )
+    monkeypatch.setattr(
+        google_drive,
+        "_download_file",
+        lambda service, item: downloaded_file,
+    )
+    monkeypatch.setattr(
+        google_drive,
+        "process_document",
+        lambda *_args, **_kwargs: pytest.fail("duplicate must not be imported"),
+    )
+
+    item = {
+        "id": "different-drive-id",
+        "name": "renamed-copy.pdf",
+        "mimeType": "application/pdf",
+        "modifiedTime": "2025-03-01T12:00:00Z",
+    }
+    result = google_drive._download_and_process(object(), source_id, item)
+
+    assert result == "duplicates"
+    sources = google_drive.list_drive_sources()
+    recent_file = sources[0]["recent_files"][0]
+    assert recent_file["name"] == "renamed-copy.pdf"
+    assert recent_file["status"] == "duplicate"
+    assert recent_file["document_id"] == document_id
+    assert recent_file["matched_filename"] == "library-document.pdf"
+
+    monkeypatch.setattr(
+        google_drive,
+        "_download_file",
+        lambda *_args, **_kwargs: pytest.fail("unchanged duplicate should be cached"),
+    )
+    assert google_drive._download_and_process(object(), source_id, item) == "duplicates"

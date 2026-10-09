@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from docvault.agent.core.audit import write_audit
+from docvault.agent.core.config import get_settings
 from docvault.agent.core.database import get_connection, json_dumps, row_to_dict
 from docvault.agent.core.privacy import mask_aadhaar, mask_sensitive_document_payload
 from docvault.agent.email_service import queue_automatic_email_actions
@@ -39,7 +40,19 @@ def approve_document(document_id: int) -> dict[str, Any]:
         if row is None:
             raise ValueError(f"Document not found: {document_id}")
         source_folder = Path(row["original_path"]).parent
+        settings = get_settings()
         destination_dir = route_folder(row["document_type"], source_folder)
+        if row["proposed_folder"]:
+            destination_dir = Path(row["proposed_folder"])
+            inbox = settings.inbox_dir.resolve(strict=False)
+            try:
+                inbox_relative_folder = destination_dir.resolve(
+                    strict=False
+                ).relative_to(inbox)
+            except ValueError:
+                pass
+            else:
+                destination_dir = settings.organized_dir / inbox_relative_folder
         path = Path(row["current_path"])
         move_document(
             conn,

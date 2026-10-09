@@ -24,7 +24,11 @@ def isolated_processor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         processor,
         "get_settings",
-        lambda: SimpleNamespace(review_dir=tmp_path / "review"),
+        lambda: SimpleNamespace(
+            review_dir=tmp_path / "review",
+            inbox_dir=tmp_path / "inbox",
+            organized_dir=tmp_path / "organized",
+        ),
     )
     monkeypatch.setattr(
         processor,
@@ -175,3 +179,123 @@ def test_text_document_is_processed_without_loading_ocr_and_keeps_location_tag(
     assert row is not None
     assert Path(row["current_path"]).is_file()
     assert location_tag is not None
+
+
+def test_upload_filename_and_folder_choices_survive_review(isolated_processor, tmp_path: Path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    source = inbox / "incoming.txt"
+    source.write_text("Unclassified personal notes for review.", encoding="utf-8")
+
+    document_id = processor.process_document(
+        source,
+        filename_override="My_Notes.txt",
+        folder_override="Travel",
+    )
+
+    with database.get_connection(isolated_processor) as conn:
+        row = conn.execute(
+            "SELECT status, proposed_filename, proposed_folder FROM documents WHERE id=?",
+            (document_id,),
+        ).fetchone()
+    assert row["status"] == "needs_review"
+    assert row["proposed_filename"] == "My_Notes.txt"
+    assert Path(row["proposed_folder"]) == tmp_path / "organized" / "Travel"
+
+    approved = review_service.approve_document(document_id)
+
+    expected_path = tmp_path / "organized" / "Travel" / "My_Notes.txt"
+    assert Path(approved["current_path"]) == expected_path
+    assert expected_path.is_file()
+    assert not source.exists()
+
+
+def test_human_confirmed_red_upload_is_saved_without_second_review(
+    isolated_processor,
+    tmp_path: Path,
+):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    source = inbox / "birth_record.txt"
+    source.write_text(
+        "Birth certificate. Date of birth: 01/01/2000.",
+        encoding="utf-8",
+    )
+    chosen_folder = tmp_path / "My Documents"
+    chosen_folder.mkdir()
+
+    document_id = processor.process_document(
+        source,
+        filename_override="Birth_Certificate.txt",
+        document_type_override="birth_certificate",
+        human_confirmed=True,
+        destination_path_override=chosen_folder,
+    )
+
+    with database.get_connection(isolated_processor) as conn:
+        row = conn.execute(
+            """
+            SELECT document_type, decision, status, classification_confidence,
+                   current_path
+            FROM documents WHERE id=?
+            """,
+            (document_id,),
+        ).fetchone()
+        actions = [
+            item["action"]
+            for item in conn.execute(
+                "SELECT action FROM audit_log WHERE document_id=?",
+                (document_id,),
+            )
+        ]
+    assert row["document_type"] == "birth_certificate"
+    assert row["decision"] == "RED"
+    assert row["classification_confidence"] < 0.6
+    assert row["status"] == "approved"
+    assert Path(row["current_path"]) == chosen_folder / "Birth_Certificate.txt"
+    assert (chosen_folder / "Birth_Certificate.txt").is_file()
+    assert not (tmp_path / "organized").exists()
+    assert "human_confirmed_upload" in actions
+    assert "needs_review" not in actions
+
+
+def test_human_confirmed_upload_requires_location_outside_organized(
+    isolated_processor,
+    tmp_path: Path,
+):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    source = inbox / "birth_record.txt"
+    source.write_text("Birth certificate", encoding="utf-8")
+    organized = tmp_path / "organized"
+    organized.mkdir()
+
+    with pytest.raises(ValueError, match="outside DocVault's organized folder"):
+        processor.process_document(
+            source,
+            document_type_override="birth_certificate",
+            human_confirmed=True,
+            destination_path_override=organized,
+        )
+
+
+def test_review_approval_moves_legacy_inbox_proposal_to_organized(
+    isolated_processor,
+    tmp_path: Path,
+):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    source = inbox / "old_upload.txt"
+    source.write_text("Unclassified personal notes for review.", encoding="utf-8")
+    document_id = processor.process_document(source, folder_override="Identity")
+    with database.get_connection(isolated_processor) as conn:
+        conn.execute(
+            "UPDATE documents SET proposed_folder=? WHERE id=?",
+            (str(inbox / "Identity"), document_id),
+        )
+
+    approved = review_service.approve_document(document_id)
+
+    expected_path = tmp_path / "organized" / "Identity" / "old_upload.txt"
+    assert Path(approved["current_path"]) == expected_path
+    assert expected_path.is_file()

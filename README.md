@@ -1,6 +1,6 @@
 # DocVault
 
-DocVault is a local document-intelligence agent for Windows 10/11 and Python 3.12. It watches a local inbox, processes PDFs, images, DOCX, HTML, and text files locally, classifies documents with explainable rules, extracts fields, safely renames/routes files, stores metadata in SQLite, exposes FTS5 search, and serves a local FastAPI API.
+DocVault is a local document-intelligence agent for Windows 10/11 and Python 3.12. It watches only folders explicitly approved by the user, processes PDFs, images, DOCX, HTML, and text files locally, classifies documents with explainable rules, extracts fields, safely renames/routes files, stores metadata in SQLite, exposes FTS5 search, and serves a local FastAPI API.
 
 This build covers the local document workflow, desktop review UI, Windows WIA scanning, and optional Google Drive import with per-source write-back. Email intake/actions, correction-driven keyword learning, Windows notifications, weekly digests, masked Aadhaar previews, DPAPI-backed encryption at rest, dry-run organization, and PDF merging are also implemented. Chrome extensions and remote generative AI are not implemented.
 
@@ -23,6 +23,8 @@ Stage G: SQLite FTS5 search, filters, review queue, correction storage, and feed
 Stage H: FastAPI, token authentication, documents/search/review/status/revert endpoints, and SSE events endpoint.
 
 Stage I: Flutter Windows desktop app with local-folder setup, rendered document previews, document/review workflows, and a physical scanner workflow with an optional scanner-site location tag.
+
+The DocVault launcher icon is shared across the Flutter UI and Windows, Android, and iOS app assets. Regenerate platform icon files with `scripts\generate_app_icon.ps1`.
 
 Stage J: recursive folder monitoring, bounded multi-file imports, local expiry reminders, optional extractive or local Ollama-assisted document retrieval, and document print/download/metadata/archive exports.
 
@@ -63,11 +65,11 @@ Edit `.env` and set a local token:
 DOCVAULT_API_TOKEN=change-me-local-token
 ```
 
-The development token is accepted only for loopback use. Before setting `DOCVAULT_HOST` to a non-loopback address, set a unique high-entropy `DOCVAULT_API_TOKEN` of at least 32 characters. `DOCVAULT_MAX_UPLOAD_BYTES` adjusts the per-file limit (default 50 MiB); multi-file imports are capped at 25 files and 100 MiB total. Local retrieval is off by default; set `DOCVAULT_LOCAL_ASSISTANT_ENABLED=true` to enable local OCR search. It returns matching excerpts and citations without sending document contents to an external service. Optional answer generation additionally requires `DOCVAULT_LOCAL_GENERATION_ENABLED=true` and a local Ollama model listening on `DOCVAULT_LOCAL_MODEL_URL`; remote model URLs are rejected.
+The development token is accepted only for loopback use. Before setting `DOCVAULT_HOST` to a non-loopback address, set a unique high-entropy `DOCVAULT_API_TOKEN` of at least 32 characters. `DOCVAULT_MAX_UPLOAD_BYTES` adjusts the per-file limit (default 50 MiB); multi-file imports are capped at 25 files and 100 MiB total. The Flutter **Document assistant** provides a conversational RAG interface over locally indexed OCR text. Enable local retrieval with `DOCVAULT_LOCAL_ASSISTANT_ENABLED=true`; it returns matching excerpts and citations without sending document contents to an external service. For generated natural-language answers, additionally set `DOCVAULT_LOCAL_GENERATION_ENABLED=true` and run a local Ollama model at `DOCVAULT_LOCAL_MODEL_URL` (default `http://127.0.0.1:11434/api/generate`). Remote model URLs are rejected. If generation is not enabled, the assistant responds with retrieved excerpts and source citations without generating or inferring facts. Restart DocVault after changing `.env`.
 
 PaddleOCR is large and may download OCR models on first use. If PaddleOCR cannot initialize, scanned documents use the Tesseract fallback, which now selects from language packs actually installed in Tesseract. The `pytesseract` Python wrapper is installed by `requirements.txt`, but the Tesseract executable and language data must also be installed; set `TESSERACT_CMD` to the executable's full path if it is not found automatically. Install `hin.traineddata` in Tesseract's `tessdata` directory to OCR Hindi text. Without a usable OCR engine/language pack, scanned documents have little classification evidence and will correctly be sent to review as RED. Digital PDFs and simulation sidecar text files can still be processed without an OCR engine.
 
-The Flutter app shows a rendered first-page document preview before upload and in the document details; OCR text is kept separate from the visual preview.
+When a file is selected in the Flutter app, DocVault classifies it before saving and shows a rendered preview, suggested document type, classifier confidence, matched signals, and filename. The user can correct the document type and filename, then must choose an existing save location. A confirmed upload is saved directly in that chosen folder, never under `data\organized`, and is marked approved without a second review queue. The original classifier confidence and decision are retained for transparency; the UI labels the document as confirmed by the user. Exact duplicate files are identified before upload and can be opened instead of stored again. The preview-classification request uses a temporary file that is deleted when the request finishes; it does not create a document record or retain the selected file. Automated folder-watch and non-confirmed API/import workflows continue to use confidence-based review routing.
 
 ## Optional Google Drive Setup
 
@@ -90,7 +92,7 @@ config\google_credentials.json
 4. Start DocVault and open **Watched folders > Google Drive > Connect Drive**. Complete sign-in with the Google account that can access the target folder and approve the requested Drive file access. This app requests full Drive file scope for the optional write-back feature; disabling write-back does not narrow the OAuth scope already granted. Disconnect/revoke access in your Google Account if you want to remove DocVault's authorization.
 5. Paste a Google Drive folder URL or folder ID, click **Add Drive Folder**, then click **Sync**.
 
-The URL can be copied from the Drive folder, for example `https://drive.google.com/drive/folders/FOLDER_ID`. The authenticated account must have access to that folder. The sync reads files from the approved folder and downloads/processes them locally. If write-back is wanted, enable **Drive write-back** on that source only after reviewing the confirmation; processed or approved imports can then be renamed and moved into category subfolders in Drive. New category folders created by DocVault are marked and skipped during recursive imports.
+The URL can be copied from the Drive folder, for example `https://drive.google.com/drive/folders/FOLDER_ID`. The authenticated account must have access to that folder. The sync reads files from the approved folder and downloads/processes them locally. If write-back is wanted, enable **Drive write-back** on that source only after reviewing the confirmation; processed or approved imports can then be renamed and moved into category subfolders in Drive. New category folders created by DocVault are marked and skipped during recursive imports. Duplicate detection compares the downloaded file's SHA-256 with documents already in the local library, so the filename does not matter. Use **View file results** on the source card to see each synced filename and, for duplicates, the matching library filename. This guarantees detection for byte-identical files; files that only look alike but have different bytes (for example, re-exported PDFs with different metadata) are not treated as exact duplicates.
 
 Native Google Docs, Sheets, Slides, and Drawings are exported as PDF before local processing. Supported PDF, image, DOCX, HTML, and TXT files are downloaded directly.
 
@@ -138,9 +140,7 @@ Authorization: Bearer change-me-local-token
 
 ## Acceptance Flow
 
-Place a supported file in `data\inbox`.
-
-When using the desktop app, place a supported file in any approved folder instead. The old `data\inbox` folder remains as a fallback for command-line runs with no approved folders configured.
+In the desktop app, approve a folder before placing files there for automatic monitoring. DocVault does not monitor `data\inbox`; files in that internal inbox are processed only when explicitly requested through the inbox-processing or import workflow.
 
 For approved local folders, processed files are moved into a category subfolder of the folder they came from. Low-confidence files remain in `data\review\<category>` until approved; approving or correcting a review item moves and renames the on-disk file into a category subfolder of its original local folder.
 
@@ -148,7 +148,7 @@ Approved folders may be watched recursively and must not overlap. Multi-file imp
 
 Supported extensions: `.pdf`, `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`, `.docx`, `.html`, `.htm`, `.txt`.
 
-DocVault waits for a stable file, hashes it, skips duplicates, queues a job, preprocesses, OCRs/extracts text, classifies, extracts fields, validates, decides GREEN/YELLOW/RED, generates tags/name/folder, moves the file safely, writes audit records, and refreshes FTS search. Size evidence contributes directly to classification scores when reliable DPI is available. WIA scans retain scanner-reported horizontal/vertical DPI in image metadata and return pixel dimensions in the scan response.
+DocVault waits for a stable file, hashes it, skips duplicates, queues a job, preprocesses, OCRs/extracts text, classifies, extracts fields, validates, decides GREEN/YELLOW/RED, generates tags/name/folder, moves the file safely, writes audit records, and refreshes FTS search. Exact duplicate detection is based on file content, not filename; a local folder scan also checks already queued or processing hashes so same-content files with different names in one scan are not both imported. Size evidence contributes directly to classification scores when reliable DPI is available. WIA scans retain scanner-reported horizontal/vertical DPI in image metadata and return pixel dimensions in the scan response.
 
 The desktop **Scan** action opens the Windows WIA device selector and acquires one page at 300 DPI. An optional site label is stored as a searchable `location:<label>` tag. Physical scanning requires an installed WIA-compatible scanner and is available on Windows only.
 
@@ -218,7 +218,7 @@ The Windows desktop app can watch approved Windows folders. A phone browser cann
 POST /api/documents/upload
 ```
 
-The uploaded file enters the same OCR, classification, review, search, and database pipeline.
+The uploaded file enters the same OCR, classification, search, and database pipeline. The desktop app first calls `POST /api/documents/classify` to prepare a no-save recommendation; the final upload accepts `filename`, `document_type`, `human_confirmed=true`, and an absolute `destination_path` chosen by the user. Confirmed uploads cannot target `data\organized`. Uploads without human confirmation continue to follow the confidence-based review flow.
 
 ## Important Safety Notes
 

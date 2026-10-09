@@ -4,6 +4,7 @@ import fitz
 from PIL import Image
 from fastapi.testclient import TestClient
 
+from docvault.agent.api import routes_documents
 from docvault.agent.api.main import app
 from docvault.agent.core.database import get_connection
 from docvault.agent.core.watched_folders import add_watched_folder, remove_watched_folder
@@ -63,6 +64,86 @@ def test_document_preview_renders_text_formats():
 
     assert response.status_code == 200
     assert Image.open(BytesIO(response.content)).size == (1000, 1400)
+
+
+def test_upload_classification_is_a_dry_run(monkeypatch):
+    observed = {}
+
+    def preview(path):
+        observed["path"] = path
+        assert path.is_file()
+        assert path.read_text(encoding="utf-8") == "Travel booking"
+        return {
+            "document_type": "travel",
+            "confidence": 0.91,
+            "decision": "GREEN",
+            "proposed_filename": "Travel_booking.txt",
+            "proposed_folder": str(path.parent / "Travel"),
+            "size": {"size_class": "UNKNOWN"},
+            "evidence": [{"source": "keywords"}],
+        }
+
+    monkeypatch.setattr(routes_documents, "preview_organization", preview)
+    with get_connection() as conn:
+        before = conn.execute("SELECT COUNT(*) AS count FROM documents").fetchone()["count"]
+
+    response = TestClient(app).post(
+        "/api/documents/classify",
+        headers={"X-API-Token": "dev-local-token"},
+        files={"file": ("travel.txt", b"Travel booking", "text/plain")},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["document_type"] == "travel"
+    assert result["proposed_filename"] == "Travel_booking.txt"
+    assert result["proposed_folder"] == "Travel"
+    assert "Travel" in result["available_folders"]
+    assert result["duplicate"] is None
+    assert not observed["path"].exists()
+    with get_connection() as conn:
+        after = conn.execute("SELECT COUNT(*) AS count FROM documents").fetchone()["count"]
+    assert after == before
+
+
+def test_upload_passes_confirmed_filename_and_destination(monkeypatch, tmp_path):
+    source = tmp_path / "incoming.txt"
+    source.write_text("Travel booking", encoding="utf-8")
+    observed = {}
+
+    async def store_upload(file, *, max_bytes=None, suppress_watcher=False):
+        await file.close()
+        return source
+
+    def process_document(path, file_hash, **overrides):
+        observed["path"] = path
+        observed["overrides"] = overrides
+        return 47
+
+    monkeypatch.setattr(routes_documents, "_store_upload", store_upload)
+    monkeypatch.setattr(routes_documents, "process_document", process_document)
+
+    response = TestClient(app).post(
+        "/api/documents/upload",
+        headers={"X-API-Token": "dev-local-token"},
+        data={
+            "filename": "My_Travel.txt",
+            "document_type": "travel",
+            "human_confirmed": "true",
+            "destination_path": str(tmp_path),
+        },
+        files={"file": ("incoming.txt", b"Travel booking", "text/plain")},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["document_id"] == 47
+    assert observed["path"] == source
+    assert observed["overrides"] == {
+        "filename_override": "My_Travel.txt",
+        "document_type_override": "travel",
+        "human_confirmed": True,
+        "destination_path_override": tmp_path,
+    }
 
 
 def test_organization_dry_run_does_not_change_source_or_database(tmp_path):

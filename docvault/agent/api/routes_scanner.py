@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from docvault.agent.core.database import get_connection
 from docvault.agent.core.hashing import sha256_file
 from docvault.agent.core.protection import encrypt_file_at_rest
 from docvault.agent.pipeline.processor import process_document
@@ -30,6 +33,18 @@ def scan_document(payload: ScanPayload):
         raise HTTPException(503, str(exc)) from exc
 
     document_id = process_document(scan.image_path, sha256_file(scan.image_path), location=location)
+    with get_connection() as conn:
+        document = conn.execute(
+            """
+            SELECT document_type, classification_confidence, decision, status,
+                   size_class, size_width_mm, size_height_mm, size_confidence, evidence_json
+            FROM documents WHERE id=?
+            """,
+            (document_id,),
+        ).fetchone()
+    if document is None:
+        raise HTTPException(500, "The scan was processed but its classification record could not be loaded")
+
     return {
         "document_id": document_id,
         "status": "scanned_and_processed",
@@ -39,4 +54,15 @@ def scan_document(payload: ScanPayload):
         "width_px": scan.width_px,
         "height_px": scan.height_px,
         "location": location,
+        "document_type": document["document_type"],
+        "classification_confidence": document["classification_confidence"],
+        "decision": document["decision"],
+        "processing_status": document["status"],
+        "measured_size": {
+            "class": document["size_class"],
+            "width_mm": document["size_width_mm"],
+            "height_mm": document["size_height_mm"],
+            "confidence": document["size_confidence"],
+        },
+        "classification_evidence": json.loads(document["evidence_json"] or "[]"),
     }

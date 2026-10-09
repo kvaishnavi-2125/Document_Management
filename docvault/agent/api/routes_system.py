@@ -14,6 +14,7 @@ from docvault.agent.core.watched_folders import (
     load_watched_folders,
     remove_watched_folder,
     set_watched_folder_status,
+    watch_target_includes_internal_inbox,
 )
 from docvault.agent.runtime import reload_current_runtime_watchers
 
@@ -69,13 +70,7 @@ def watched_folders():
 @router.post("/watch/folders", dependencies=[Depends(require_token)])
 def add_watch_folder(payload: WatchedFolderPayload):
     try:
-        folders = add_watched_folder(Path(payload.path))
-        if payload.recursive:
-            with get_connection() as conn:
-                conn.execute(
-                    "UPDATE watched_folders SET recursive=1 WHERE path=? AND status!='removed'",
-                    (str(Path(payload.path).resolve()),),
-                )
+        folders = add_watched_folder(Path(payload.path), recursive=payload.recursive)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     reloaded = reload_current_runtime_watchers()
@@ -89,7 +84,19 @@ def add_watch_folder(payload: WatchedFolderPayload):
 @router.patch("/watch/folders", dependencies=[Depends(require_token)])
 def update_watch_folder(payload: WatchedFolderStatusPayload):
     try:
-        folders = set_watched_folder_status(Path(payload.path), payload.status) if payload.status else load_watched_folders()
+        if (
+            payload.recursive is not None
+            and watch_target_includes_internal_inbox(
+                Path(payload.path),
+                recursive=payload.recursive,
+            )
+        ):
+            raise ValueError("The internal inbox is not monitored; choose another folder")
+        folders = (
+            set_watched_folder_status(Path(payload.path), payload.status)
+            if payload.status
+            else load_watched_folders()
+        )
         if payload.status and payload.status not in {"enabled", "paused"}:
             raise ValueError("Folder status must be enabled or paused")
         if payload.recursive is not None:

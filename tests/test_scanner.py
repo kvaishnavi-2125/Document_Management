@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from PIL import Image
 
 from docvault.agent.api import routes_scanner
+from docvault.agent.core.database import get_connection
 from docvault.agent.scanner import windows_wia
 from docvault.agent.scanner.size_measurement import measure_document_size
 
@@ -55,6 +56,31 @@ def test_scan_route_processes_scan_and_stores_optional_location(
             return windows_wia.ScanResult(scan_path, dpi, 30, 40, dpi)
 
     monkeypatch.setattr(routes_scanner, "WindowsWIAScanner", FakeScanner)
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, _query, _params):
+            return self
+
+        def fetchone(self):
+            return {
+                "document_type": "ssc_marksheet",
+                "classification_confidence": 0.8,
+                "decision": "GREEN",
+                "status": "processed",
+                "size_class": "A4",
+                "size_width_mm": 210.0,
+                "size_height_mm": 297.0,
+                "size_confidence": 0.95,
+                "evidence_json": '["size:A4"]',
+            }
+
+    monkeypatch.setattr(routes_scanner, "get_connection", FakeConnection)
     monkeypatch.setattr(
         routes_scanner,
         "process_document",
@@ -72,6 +98,14 @@ def test_scan_route_processes_scan_and_stores_optional_location(
     assert result["dpi"] == 400
     assert observed["location"] == "Main office"
     assert observed["path"] == scan_path
+    assert result["status"] == "scanned_and_processed"
+    assert result["measured_size"] == {
+        "class": "A4",
+        "width_mm": 210.0,
+        "height_mm": 297.0,
+        "confidence": 0.95,
+    }
+    assert result["classification_evidence"] == ["size:A4"]
 
 
 def test_wia_script_escapes_output_path():

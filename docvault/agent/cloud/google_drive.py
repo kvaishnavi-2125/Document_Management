@@ -173,7 +173,22 @@ def list_drive_sources() -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM drive_sources WHERE status!='removed' ORDER BY added_at DESC"
         ).fetchall()
-    return [row_to_dict(row) or {} for row in rows]
+        sources = [row_to_dict(row) or {} for row in rows]
+        for source in sources:
+            files = conn.execute(
+                """
+                SELECT f.drive_file_id,f.name,f.status,f.last_error,f.document_id,
+                       d.current_filename AS matched_filename
+                FROM drive_files f
+                LEFT JOIN documents d ON d.id=f.document_id
+                WHERE f.source_id=?
+                ORDER BY f.downloaded_at DESC,f.id DESC
+                LIMIT 20
+                """,
+                (source["id"],),
+            ).fetchall()
+            source["recent_files"] = [row_to_dict(file) or {} for file in files]
+    return sources
 
 
 def sync_drive_sources() -> dict[str, Any]:
@@ -366,7 +381,7 @@ def _download_and_process(service, source_id: int, item: dict[str, Any]) -> str:
             "SELECT document_id,status FROM drive_files WHERE drive_file_id=? AND modified_time=?",
             (file_id, modified_time),
         ).fetchone()
-        if existing_drive and existing_drive["status"] == "processed":
+        if existing_drive and existing_drive["status"] in {"processed", "duplicate"}:
             return "duplicates"
 
     try:

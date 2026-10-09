@@ -59,6 +59,40 @@ def test_watched_folder_overlap_is_rejected_and_recursion_is_stored(
     assert watched_folders.effective_watch_folders() == []
 
 
+def test_internal_inbox_is_never_automatically_watched(
+    tmp_path: Path,
+    isolated_database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    monkeypatch.setattr(
+        watched_folders,
+        "get_settings",
+        lambda: SimpleNamespace(database_path=isolated_database, inbox_dir=inbox),
+    )
+
+    assert watched_folders.load_watch_targets() == []
+    assert watched_folders.effective_watch_folders() == []
+    with pytest.raises(ValueError, match="internal inbox is not monitored"):
+        watched_folders.add_watched_folder(inbox)
+    with pytest.raises(ValueError, match="internal inbox is not monitored"):
+        watched_folders.add_watched_folder(tmp_path, recursive=True)
+
+    with database.get_connection(isolated_database) as conn:
+        conn.execute(
+            "INSERT INTO watched_folders(path,status) VALUES (?, 'enabled')",
+            (str(inbox),),
+        )
+    assert watched_folders.load_watch_targets() == []
+    with database.get_connection(isolated_database) as conn:
+        status = conn.execute(
+            "SELECT status FROM watched_folders WHERE path=?",
+            (str(inbox),),
+        ).fetchone()["status"]
+    assert status == "removed"
+
+
 def test_agent_runtime_watcher_start_stop_uses_only_temporary_folder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -211,6 +245,7 @@ def test_local_retrieval_is_opt_in(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_local_retrieval_returns_cited_excerpts(monkeypatch: pytest.MonkeyPatch):
+    observed = {}
     monkeypatch.setattr(
         routes_tools,
         "get_settings",
@@ -222,7 +257,8 @@ def test_local_retrieval_returns_cited_excerpts(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(
         routes_tools,
         "search_documents",
-        lambda query: {
+        lambda query: observed.update({"query": query})
+        or {
             "results": [
                 {
                     "id": 9,
@@ -234,11 +270,25 @@ def test_local_retrieval_returns_cited_excerpts(monkeypatch: pytest.MonkeyPatch)
         },
     )
     response = routes_tools.ask_local_documents(
-        routes_tools.QuestionPayload(question="Which nationality is shown?")
+        routes_tools.QuestionPayload(
+            question="When does it expire?",
+            history=[
+                routes_tools.ChatMessagePayload(
+                    role="user",
+                    content="Tell me about my passport",
+                ),
+                routes_tools.ChatMessagePayload(
+                    role="assistant",
+                    content="I found your passport.",
+                ),
+            ],
+        )
     )
     assert response["mode"] == "local_extractive_retrieval"
     assert response["sources"][0]["document_id"] == 9
     assert "Nationality: Synthetic" in response["sources"][0]["excerpt"]
+    assert "passport" in observed["query"]
+    assert "expire" in observed["query"]
 
 
 def test_local_generation_uses_only_the_configured_loopback_model(
@@ -275,12 +325,14 @@ def test_local_generation_uses_only_the_configured_loopback_model(
     answer = routes_tools._generate_local_answer(
         "Which nationality?",
         [{"document_id": 9, "filename": "synthetic.pdf", "excerpt": "Synthetic"}],
+        [routes_tools.ChatMessagePayload(role="user", content="Tell me about my passport")],
     )
 
     assert answer == "Nationality is Synthetic [9]."
     assert captured["url"].startswith("http://127.0.0.1:")
     assert captured["payload"]["model"] == "test-model"
     assert "Synthetic" in captured["payload"]["prompt"]
+    assert "Tell me about my passport" in captured["payload"]["prompt"]
 
 
 def test_synthetic_evaluation_reports_expected_predictions():

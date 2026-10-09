@@ -7,7 +7,7 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from docvault.agent.core.config import get_thresholds
-from docvault.agent.core.database import get_connection, init_db
+from docvault.agent.core.database import init_db
 from docvault.agent.core.hashing import sha256_file
 from docvault.agent.core.logging_config import get_logger
 from docvault.agent.core.watched_folders import record_folder_duplicate, record_folder_error, record_folder_queued, record_folder_scan
@@ -42,13 +42,14 @@ class FolderEventHandler(FileSystemEventHandler):
                 return
             file_hash = sha256_file(path)
             init_db()
-            with get_connection() as conn:
-                duplicate = conn.execute("SELECT id FROM documents WHERE sha256=?", (file_hash,)).fetchone()
-                if duplicate:
-                    record_folder_duplicate(path)
-                    logger.info("Duplicate skipped: %s", path, extra={"event": "duplicate_skipped", "document_id": duplicate["id"]})
-                    return
-            self.job_queue.enqueue(path, file_hash)
+            if not self.job_queue.enqueue_if_new(path, file_hash):
+                record_folder_duplicate(path)
+                logger.info(
+                    "Duplicate skipped: %s",
+                    path,
+                    extra={"event": "duplicate_skipped", "document_id": "-"},
+                )
+                return
             record_folder_queued(path)
             logger.info("Document detected: %s", path, extra={"event": "document_detected", "document_id": "-"})
         except Exception as exc:  # noqa: BLE001
