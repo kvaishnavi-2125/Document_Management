@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "DocVault Drive Organizer",
+  "description": "Classify, organize, deduplicate, and review Google Drive documents with DocVault.",
+  "version": "0.1.0",
+  "permissions": [
+    "activeTab",
+    "downloads",
+    "scripting",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "service_worker.js"
+  },
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://drive.google.com/drive/*"],
+      "js": ["drive_status.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "DocVault Drive Organizer",
+    "default_popup": "popup.html"
+  }
+}

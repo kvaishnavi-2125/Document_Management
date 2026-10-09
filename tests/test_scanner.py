@@ -37,7 +37,7 @@ def test_wia_scanner_saves_image_with_reported_resolution(
     assert result.dpi_y == 100
     assert (result.width_px, result.height_px) == (827, 1169)
     assert measure_document_size(result.image_path)["size_class"] == "A4"
-    assert "$dialog.ShowSelectDevice(1" in captured["script"]
+    assert "$dialog.ShowSelectDevice(1, $true, $false)" in captured["script"]
     assert "$dialog.ShowTransfer" in captured["script"]
     assert "Properties.Item(6147).Value = 300" in captured["script"]
 

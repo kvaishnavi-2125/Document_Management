@@ -5,6 +5,7 @@ from pathlib import Path
 from string import Formatter
 
 from docvault.agent.core.config import get_doc_types, get_naming_config
+from docvault.agent.core.database import get_connection
 
 INVALID_WINDOWS = r'<>:"/\|?*'
 
@@ -30,11 +31,28 @@ def unique_path(path: Path) -> Path:
 
 def generate_filename(document_type: str, fields: dict, original_path: Path, sha256: str) -> str:
     rules = get_doc_types().get(document_type, {})
-    template = rules.get("filename_template") or get_naming_config().get("default_template", "{document_type}_{sha8}")
+    with get_connection() as conn:
+        customization = conn.execute(
+            "SELECT filename_template FROM document_customizations WHERE document_type=?",
+            (document_type,),
+        ).fetchone()
+    template = (
+        (customization["filename_template"] if customization else None)
+        or rules.get("filename_template")
+        or get_naming_config().get("default_template", "{document_type}_{sha8}")
+    )
     values = {"document_type": document_type, "sha8": sha256[:8], "date": "undated"}
     for key, value in fields.items():
         raw = getattr(value, "value", value)
         values[key] = sanitize_filename(str(raw))
+    if values.get("student_name"):
+        values.setdefault("name", values["student_name"])
+    elif values.get("name"):
+        values.setdefault("student_name", values["name"])
+    if values.get("pan_number"):
+        values["number"] = values["pan_number"]
+    if values.get("examination"):
+        values["exam"] = values["examination"]
     if "aadhaar_number" in values:
         values["aadhaar_last4"] = str(values["aadhaar_number"])[-4:]
     try:

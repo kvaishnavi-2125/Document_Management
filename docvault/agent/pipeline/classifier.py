@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ def classify(
     fields = extracted_fields or {}
     size_class = (size_info or {}).get("size_class")
     learned_keywords = _learned_keywords()
+    custom_keywords = _custom_keywords()
     scored: list[tuple[str, float, list[str]]] = []
     for doc_type, rules in doc_types.items():
         if doc_type == "other":
@@ -44,7 +46,11 @@ def classify(
         keywords = rules.get("keywords", [])
         if keywords:
             hits = [kw for kw in keywords if kw.lower() in lowered]
-            keyword_score = min(0.35, 0.08 * len(hits))
+            weights = rules.get("keyword_weights", {}) or {}
+            keyword_score = min(
+                0.55,
+                sum(float(weights.get(keyword, 0.08)) for keyword in hits),
+            )
             score += keyword_score
             evidence.extend([f"keyword:{kw}" for kw in hits[:5]])
         learned_hits = [
@@ -54,6 +60,19 @@ def classify(
         if learned_hits:
             score += min(0.16, 0.04 * len(learned_hits))
             evidence.extend(f"learned_keyword:{term}" for term in learned_hits[:4])
+        configured_terms = {
+            str(keyword).casefold()
+            for keyword in keywords
+            if isinstance(keyword, str)
+        }
+        custom_hits = [
+            term for term in custom_keywords.get(doc_type, ())
+            if term.casefold() not in configured_terms
+            and re.search(rf"(?<!\w){re.escape(term)}(?!\w)", lowered, re.UNICODE)
+        ]
+        if custom_hits:
+            score += min(0.45, 0.18 * len(custom_hits))
+            evidence.extend(f"user_keyword:{term}" for term in custom_hits[:4])
         regexes = rules.get("regex", {}) or {}
         for field, pattern in regexes.items():
             if re.search(pattern, text, re.I):
@@ -103,4 +122,27 @@ def _learned_keywords() -> dict[str, list[str]]:
     result: dict[str, list[str]] = {}
     for row in rows:
         result.setdefault(row["document_type"], []).append(row["term"])
+    return result
+
+
+def _custom_keywords() -> dict[str, list[str]]:
+    global _LEARNING_SCHEMA_PATH
+    database_path = get_settings().database_path
+    if _LEARNING_SCHEMA_PATH != database_path:
+        with _LEARNING_SCHEMA_LOCK:
+            if _LEARNING_SCHEMA_PATH != database_path:
+                init_db()
+                _LEARNING_SCHEMA_PATH = database_path
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT document_type,keywords_json FROM document_customizations"
+        ).fetchall()
+    result: dict[str, list[str]] = {}
+    for row in rows:
+        terms = json.loads(row["keywords_json"])
+        if not isinstance(terms, list):
+            raise ValueError("Stored custom document keywords are invalid")
+        result[row["document_type"]] = [
+            term.casefold() for term in terms if isinstance(term, str) and term
+        ]
     return result

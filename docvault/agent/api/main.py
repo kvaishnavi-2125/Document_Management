@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 from fastapi.responses import Response
+from fastapi.middleware.cors import CORSMiddleware
 
 from docvault.agent.core.database import init_db
 from docvault.agent.core.logging_config import configure_logging
 
 from .dashboard import dashboard_response
 from .events import router as events_router
+from .routes_assistant import router as assistant_router
 from .routes_email import router as email_router
 from .routes_insights import router as insights_router
 from .routes_documents import router as documents_router
@@ -23,6 +25,12 @@ def create_app() -> FastAPI:
     configure_logging()
     init_db()
     app = FastAPI(title="DocVault API", version="0.4.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^chrome-extension://[a-p]{32}$",
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["X-API-Token", "Content-Type"],
+    )
 
     @app.get("/")
     def root():
@@ -33,6 +41,7 @@ def create_app() -> FastAPI:
         return Response(status_code=204)
 
     app.include_router(system_router)
+    app.include_router(assistant_router)
     app.include_router(insights_router)
     app.include_router(documents_router)
     app.include_router(drive_router)

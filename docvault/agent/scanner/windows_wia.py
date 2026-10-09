@@ -79,7 +79,7 @@ def _wia_script(dpi: int, output_path: Path) -> str:
     return f"""
 $ErrorActionPreference = 'Stop'
 $dialog = New-Object -ComObject WIA.CommonDialog
-$device = $dialog.ShowSelectDevice(1, $false, $false)
+$device = $dialog.ShowSelectDevice(1, $true, $false)
 if ($null -eq $device) {{ throw 'No scanner was selected.' }}
 $item = $device.Items.Item(1)
 $item.Properties.Item(6147).Value = {dpi}

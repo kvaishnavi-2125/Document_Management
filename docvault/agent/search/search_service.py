@@ -30,8 +30,10 @@ def search_documents(
     date_from: str | None = None,
     date_to: str | None = None,
     size: str | None = None,
+    file_type: str | None = None,
     decision: str | None = None,
     status: str | None = None,
+    drive_only: bool = False,
 ) -> dict[str, Any]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -50,6 +52,14 @@ def search_documents(
     if size:
         clauses.append("d.size_class=?")
         params.append(size)
+    if file_type:
+        clauses.append("lower(d.current_filename) LIKE ? ESCAPE '\\'")
+        escaped_extension = file_type.lower().lstrip(".").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params.append(f"%.{escaped_extension}")
+    if drive_only:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM drive_files df WHERE df.document_id=d.id)"
+        )
     if date_from:
         clauses.append("date(d.created_at)>=date(?)")
         params.append(date_from)
@@ -57,7 +67,7 @@ def search_documents(
         clauses.append("date(d.created_at)<=date(?)")
         params.append(date_to)
     if tag:
-        clauses.append("EXISTS (SELECT 1 FROM document_tags dt JOIN tags t ON t.id=dt.tag_id WHERE dt.document_id=d.id AND t.name=?)")
+        clauses.append("EXISTS (SELECT 1 FROM document_tags dt JOIN tags t ON t.id=dt.tag_id WHERE dt.document_id=d.id AND lower(t.name)=lower(?))")
         params.append(tag)
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     sql = f"SELECT d.* FROM documents d {where} ORDER BY d.modified_at DESC LIMIT 100"

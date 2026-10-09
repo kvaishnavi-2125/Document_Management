@@ -1,3 +1,5 @@
+import pytest
+
 from docvault.agent.pipeline.classifier import classify
 from docvault.agent.pipeline.extractor import extract_fields
 
@@ -38,3 +40,35 @@ def test_classification_uses_measured_size_as_scoring_evidence():
 
     assert "size:A4" in with_a4.evidence
     assert with_a4.confidence > without_size.confidence
+
+
+def test_user_defined_vocabulary_contributes_classification_score(monkeypatch):
+    import docvault.agent.pipeline.classifier as classifier
+
+    monkeypatch.setattr(classifier, "_learned_keywords", lambda: {})
+    monkeypatch.setattr(
+        classifier,
+        "_custom_keywords",
+        lambda: {"insurance": ["violet umbrella phrase"]},
+    )
+
+    result = classifier.classify("violet umbrella phrase")
+
+    assert result.document_type == "insurance"
+    assert "user_keyword:violet umbrella phrase" in result.evidence
+
+
+@pytest.mark.parametrize(
+    ("phrase", "evidence"),
+    [
+        ("उत्पन्न दाखला", "keyword:उत्पन्न दाखला"),
+        ("उत्पन्न प्रमाणपत्र", "keyword:उत्पन्न प्रमाणपत्र"),
+        ("utpanna dakhala", "keyword:utpanna dakhala"),
+        ("utpannacha dakhala", "keyword:utpannacha dakhala"),
+    ],
+)
+def test_marathi_income_certificate_phrase_outweighs_aadhaar_number_evidence(phrase, evidence):
+    result = classify(f"{phrase} तहसीलदार वार्षिक उत्पन्न आधार क्रमांक 2345 6789 0123")
+
+    assert result.document_type == "income_certificate"
+    assert evidence in result.evidence

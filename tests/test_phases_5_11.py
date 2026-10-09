@@ -237,11 +237,21 @@ def test_archive_export_contains_only_selected_document_and_manifest(
     assert manifest[0]["document_id"] == document_id
 
 
-def test_local_retrieval_is_opt_in(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(routes_tools, "get_settings", lambda: SimpleNamespace(local_assistant_enabled=False))
-    with pytest.raises(HTTPException) as error:
-        routes_tools.ask_local_documents(routes_tools.QuestionPayload(question="find passport"))
-    assert error.value.status_code == 503
+def test_local_retrieval_works_without_local_model(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        routes_tools,
+        "get_settings",
+        lambda: SimpleNamespace(
+            local_assistant_enabled=False,
+            local_generation_enabled=False,
+        ),
+    )
+    monkeypatch.setattr(routes_tools, "search_documents", lambda query: {"results": []})
+    response = routes_tools.ask_local_documents(
+        routes_tools.QuestionPayload(question="find passport")
+    )
+    assert response["mode"] == "local_extractive_retrieval"
+    assert "local library" in response["answer"]
 
 
 def test_local_retrieval_returns_cited_excerpts(monkeypatch: pytest.MonkeyPatch):

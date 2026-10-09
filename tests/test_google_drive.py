@@ -2,25 +2,30 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from docvault.agent.core import database
 from docvault.agent.cloud import google_drive
+from docvault.agent.api import routes_documents
 
 
 class _FilesApi:
     def __init__(self):
         self.updates = []
+        self.creates = []
+        self.remote_parents = ["source-folder"]
 
     def list(self, **kwargs):
         return _Request({"files": []})
 
     def create(self, **kwargs):
+        self.creates.append(kwargs)
         return _Request({"id": "category-folder"})
 
     def get(self, **kwargs):
-        return _Request({"id": "drive-file", "name": "Old name.pdf", "parents": ["source-folder"]})
+        return _Request({"id": "drive-file", "name": "Old name.pdf", "parents": self.remote_parents})
 
     def update(self, **kwargs):
         self.updates.append(kwargs)
@@ -43,6 +48,22 @@ class _DriveService:
         return self.api
 
 
+class _FolderFilesApi:
+    def get(self, **kwargs):
+        return _Request(
+            {
+                "id": kwargs["fileId"],
+                "name": "Source",
+                "mimeType": "application/vnd.google-apps.folder",
+            }
+        )
+
+
+class _FolderDriveService:
+    def files(self):
+        return _FolderFilesApi()
+
+
 def _drive_store(db_path: Path, enabled: int) -> None:
     database.init_db(db_path)
     with database.get_connection(db_path) as conn:
@@ -60,7 +81,15 @@ def _drive_store(db_path: Path, enabled: int) -> None:
                 document_type,status
             ) VALUES (?,?,?,?,?,?,?)
             """,
-            ("old.pdf", "new-private.pdf", "old.pdf", "new.pdf", "drive-hash", "private_document", "processed"),
+            (
+                "old.pdf",
+                "new-private.pdf",
+                str(db_path.parent / "old.pdf"),
+                str(db_path.parent / "new.pdf"),
+                "drive-hash",
+                "private_document",
+                "processed",
+            ),
         )
         conn.execute(
             """
@@ -108,6 +137,11 @@ def test_drive_writeback_moves_and_renames_opted_in_document(
         lambda: database.get_connection(db_path),
     )
     monkeypatch.setattr(google_drive, "_service", lambda: service)
+    monkeypatch.setattr(
+        google_drive,
+        "get_settings",
+        lambda: SimpleNamespace(data_dir=db_path.parent),
+    )
 
     result = google_drive.writeback_drive_document(1)
 
@@ -118,6 +152,323 @@ def test_drive_writeback_moves_and_renames_opted_in_document(
         assert conn.execute(
             "SELECT writeback_status FROM drive_files WHERE drive_file_id='drive-file'"
         ).fetchone()["writeback_status"] == "complete"
+
+
+def test_drive_writeback_creates_category_in_approved_source_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "drive-category.db"
+    _drive_store(db_path, enabled=1)
+    with database.get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE documents SET proposed_folder=? WHERE id=1",
+            (str(db_path.parent / "local-working-copy" / "Education"),),
+        )
+        conn.execute(
+            "UPDATE drive_files SET parent_folder_id='nested-source-folder' WHERE drive_file_id='drive-file'"
+        )
+    service = _DriveService()
+    service.api.remote_parents = ["nested-source-folder"]
+    monkeypatch.setattr(google_drive, "get_connection", lambda: database.get_connection(db_path))
+    monkeypatch.setattr(google_drive, "_service", lambda: service)
+    monkeypatch.setattr(
+        google_drive,
+        "get_settings",
+        lambda: SimpleNamespace(data_dir=db_path.parent),
+    )
+
+    result = google_drive.writeback_drive_document(1)
+
+    assert result["folder"] == "Education"
+    assert service.api.creates[0]["body"]["name"] == "Education"
+    assert service.api.creates[0]["body"]["parents"] == ["source-folder"]
+    assert service.api.updates[0]["addParents"] == "category-folder"
+    assert service.api.updates[0]["removeParents"] == "nested-source-folder"
+
+
+@pytest.mark.parametrize(
+    ("name", "mime_type", "expected"),
+    [
+        ("1", "application/pdf", ("1.pdf", None)),
+        ("2", "image/jpeg", ("2.jpg", None)),
+        ("3", "image/png", ("3.png", None)),
+        ("notes.txt", "application/octet-stream", ("notes.txt", None)),
+        (
+            "Document",
+            "application/vnd.google-apps.document",
+            ("Document.pdf", "application/pdf"),
+        ),
+    ],
+)
+def test_drive_download_infers_supported_extension_from_mime_type(
+    name: str,
+    mime_type: str,
+    expected: tuple[str, str | None],
+):
+    assert google_drive._drive_download_name(name, mime_type) == expected
+
+
+def test_drive_download_error_includes_unsupported_mime_type():
+    with pytest.raises(ValueError, match="MIME type: application/octet-stream"):
+        google_drive._drive_download_name("1", "application/octet-stream")
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"%PDF-1.7 document", ".pdf"),
+        (b"\xff\xd8\xff\xdbimage", ".jpg"),
+        (b"\x89PNG\r\n\x1a\nimage", ".png"),
+        (b"plain text document", ".txt"),
+        (b"\x00\x01\x02\x03", None),
+    ],
+)
+def test_drive_download_detects_extensionless_file_content(
+    tmp_path: Path,
+    content: bytes,
+    expected: str | None,
+):
+    downloaded = tmp_path / "drive-file.download"
+    downloaded.write_bytes(content)
+
+    assert google_drive._detect_download_extension(downloaded) == expected
+
+
+def test_drive_download_uses_content_signature_when_name_and_mime_are_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import googleapiclient.http
+
+    class _DownloadFilesApi:
+        def get_media(self, **_kwargs):
+            return object()
+
+    class _DownloadService:
+        def files(self):
+            return _DownloadFilesApi()
+
+    class _Downloader:
+        def __init__(self, destination, _request):
+            self.destination = destination
+
+        def next_chunk(self):
+            self.destination.write(b"%PDF-1.7 downloaded content")
+            return None, True
+
+    download_dir = tmp_path / "drive_imports"
+    download_dir.mkdir()
+    monkeypatch.setattr(google_drive, "drive_download_dir", lambda: download_dir)
+    monkeypatch.setattr(google_drive, "encrypt_file_at_rest", lambda _path: None)
+    monkeypatch.setattr(googleapiclient.http, "MediaIoBaseDownload", _Downloader)
+
+    result = google_drive._download_file(
+        _DownloadService(),
+        {"id": "drive-id", "name": "1", "mimeType": "application/octet-stream"},
+    )
+
+    assert result.name == "1.pdf"
+    assert result.read_bytes() == b"%PDF-1.7 downloaded content"
+
+
+def test_drive_writeback_removes_local_document_copies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "drive-only.db"
+    _drive_store(db_path, enabled=1)
+    data_dir = tmp_path / "data"
+    local_document = data_dir / "managed" / "document.pdf"
+    local_download = data_dir / "drive_imports" / "download.pdf"
+    local_document.parent.mkdir(parents=True)
+    local_download.parent.mkdir(parents=True)
+    local_document.write_bytes(b"managed copy")
+    local_download.write_bytes(b"downloaded copy")
+    with database.get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE documents SET current_path=? WHERE id=1",
+            (str(local_document),),
+        )
+        conn.execute(
+            "UPDATE drive_files SET local_path=? WHERE drive_file_id='drive-file'",
+            (str(local_download),),
+        )
+
+    monkeypatch.setattr(
+        google_drive,
+        "get_connection",
+        lambda: database.get_connection(db_path),
+    )
+    monkeypatch.setattr(google_drive, "_service", lambda: _DriveService())
+    monkeypatch.setattr(
+        google_drive,
+        "get_settings",
+        lambda: SimpleNamespace(data_dir=data_dir),
+    )
+
+    result = google_drive.writeback_drive_document(1)
+
+    assert result["local_copy_removed"] is True
+    assert not local_document.exists()
+    assert not local_download.exists()
+    with database.get_connection(db_path) as conn:
+        assert conn.execute(
+            "SELECT local_path FROM drive_files WHERE drive_file_id='drive-file'"
+        ).fetchone()["local_path"] is None
+
+
+def test_drive_writeback_failure_preserves_local_document(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "drive-retry.db"
+    _drive_store(db_path, enabled=1)
+    local_document = db_path.parent / "new.pdf"
+    local_document.write_bytes(b"retryable document")
+    service = _DriveService()
+
+    def fail_update(**_kwargs):
+        raise OSError("Drive update failed")
+
+    monkeypatch.setattr(
+        service.api,
+        "update",
+        fail_update,
+    )
+    monkeypatch.setattr(
+        google_drive,
+        "get_connection",
+        lambda: database.get_connection(db_path),
+    )
+    monkeypatch.setattr(google_drive, "_service", lambda: service)
+    monkeypatch.setattr(
+        google_drive,
+        "get_settings",
+        lambda: SimpleNamespace(data_dir=db_path.parent),
+    )
+
+    with pytest.raises(OSError, match="Drive update failed"):
+        google_drive.writeback_drive_document(1)
+
+    assert local_document.is_file()
+
+
+def test_reprocessing_drive_document_resets_completed_writeback_for_new_classification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "drive-reprocess.db"
+    _drive_store(db_path, enabled=1)
+    local_document = tmp_path / "old.pdf"
+    local_document.write_bytes(b"document content")
+    with database.get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE documents SET current_path=?,status='processed' WHERE id=1",
+            (str(local_document),),
+        )
+        conn.execute(
+            """
+            UPDATE drive_files SET writeback_status='complete'
+            WHERE drive_file_id='drive-file'
+            """
+        )
+    monkeypatch.setattr(
+        routes_documents,
+        "get_connection",
+        lambda: database.get_connection(db_path),
+    )
+    monkeypatch.setattr(routes_documents, "sha256_file", lambda _path: "new-content-hash")
+    monkeypatch.setattr(routes_documents, "process_document", lambda *_args, **_kwargs: 1)
+    observed = {}
+
+    def writeback(document_id):
+        with database.get_connection(db_path) as conn:
+            observed["writeback_status"] = conn.execute(
+                "SELECT writeback_status FROM drive_files WHERE document_id=?",
+                (document_id,),
+            ).fetchone()["writeback_status"]
+        return {"status": "written_back"}
+
+    monkeypatch.setattr(routes_documents, "writeback_drive_document", writeback)
+
+    result = routes_documents._reprocess_document(1)
+
+    assert result["status"] == "reprocessed"
+    assert observed["writeback_status"] == "pending"
+
+
+def test_approved_auto_organize_source_enables_drive_writeback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "source-approval.db"
+    database.init_db(db_path)
+    monkeypatch.setattr(
+        google_drive,
+        "get_connection",
+        lambda: database.get_connection(db_path),
+    )
+    monkeypatch.setattr(google_drive, "_service", lambda: _FolderDriveService())
+
+    result = google_drive.add_drive_source(
+        "source-folder-id",
+        writeback_enabled=True,
+    )
+
+    assert result["sources"][0]["writeback_enabled"] == 1
+
+
+def test_drive_document_can_be_fetched_again_after_local_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "drive-fetch.db"
+    database.init_db(db_path)
+    with database.get_connection(db_path) as conn:
+        source_id = conn.execute(
+            "INSERT INTO drive_sources(folder_id,name) VALUES (?,?)",
+            ("source-folder", "Source"),
+        ).lastrowid
+        document_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256
+            ) VALUES (?,?,?,?,?)
+            """,
+            (
+                "cloud.pdf",
+                "cloud.pdf",
+                str(tmp_path / "deleted.pdf"),
+                str(tmp_path / "deleted.pdf"),
+                "cloud-hash",
+            ),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO drive_files(drive_file_id,source_id,document_id,name,mime_type)
+            VALUES (?,?,?,?,?)
+            """,
+            ("cloud-drive-id", source_id, document_id, "cloud.pdf", "application/pdf"),
+        )
+    downloaded_path = tmp_path / "temporary-download.pdf"
+    downloaded_path.write_bytes(b"document content from Drive")
+    monkeypatch.setattr(
+        google_drive,
+        "get_connection",
+        lambda: database.get_connection(db_path),
+    )
+    monkeypatch.setattr(google_drive, "_service", lambda: _DriveService())
+    monkeypatch.setattr(
+        google_drive,
+        "_download_file",
+        lambda *_args, **_kwargs: downloaded_path,
+    )
+
+    with google_drive.materialize_drive_document(document_id) as path:
+        assert path.read_bytes() == b"document content from Drive"
+
+    assert not downloaded_path.exists()
 
 
 def test_drive_sync_persists_per_source_progress(

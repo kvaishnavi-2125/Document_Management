@@ -181,6 +181,28 @@ def test_text_document_is_processed_without_loading_ocr_and_keeps_location_tag(
     assert location_tag is not None
 
 
+def test_processing_persists_validated_expiry_for_assistant_queries(
+    isolated_processor,
+    tmp_path: Path,
+):
+    source = tmp_path / "insurance.txt"
+    source.write_text(
+        "Insurance policy Policy Number: POL-123 Holder: Riya Sharma "
+        "Start Date: 01/01/2025 Expiry Date: 31/12/2027",
+        encoding="utf-8",
+    )
+
+    document_id = processor.process_document(source)
+
+    with database.get_connection(isolated_processor) as conn:
+        row = conn.execute(
+            "SELECT document_type,expiry_date FROM documents WHERE id=?",
+            (document_id,),
+        ).fetchone()
+    assert row["document_type"] == "insurance"
+    assert row["expiry_date"] == "2027-12-31"
+
+
 def test_upload_filename_and_folder_choices_survive_review(isolated_processor, tmp_path: Path):
     inbox = tmp_path / "inbox"
     inbox.mkdir()

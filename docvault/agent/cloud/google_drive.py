@@ -5,10 +5,13 @@ import json
 import logging
 import re
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+from zipfile import BadZipFile, ZipFile
 
 from docvault.agent.core.config import get_settings
+from docvault.agent.core.categories import require_category
 from docvault.agent.core.database import get_connection, init_db, row_to_dict
 from docvault.agent.core.hashing import sha256_file
 from docvault.agent.pipeline.naming import unique_path
@@ -18,6 +21,7 @@ from docvault.agent.core.config import get_doc_types
 from docvault.agent.core.audit import write_audit
 from docvault.agent.core.protection import (
     encrypt_file_at_rest,
+    materialize_file,
     read_protected_file,
     store_protected_file,
 )
@@ -32,6 +36,17 @@ GOOGLE_DOC_EXPORTS = {
     "application/vnd.google-apps.spreadsheet": (".pdf", "application/pdf"),
     "application/vnd.google-apps.presentation": (".pdf", "application/pdf"),
     "application/vnd.google-apps.drawing": (".pdf", "application/pdf"),
+}
+DRIVE_MIME_EXTENSIONS = {
+    "application/pdf": ".pdf",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/tiff": ".tif",
+    "application/x-pdf": ".pdf",
+    "text/html": ".html",
+    "text/plain": ".txt",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
 }
 
 
@@ -113,7 +128,12 @@ def drive_status() -> dict[str, Any]:
     }
 
 
-def add_drive_source(folder: str, name: str | None = None, recursive: bool = False) -> dict[str, Any]:
+def add_drive_source(
+    folder: str,
+    name: str | None = None,
+    recursive: bool = False,
+    writeback_enabled: bool = False,
+) -> dict[str, Any]:
     init_db()
     folder_id = parse_folder_id(folder)
     service = _service()
@@ -124,15 +144,16 @@ def add_drive_source(folder: str, name: str | None = None, recursive: bool = Fal
     with get_connection() as conn:
         conn.execute(
             """
-            INSERT INTO drive_sources(folder_id,name,status,recursive)
-            VALUES (?,?,?,?)
+            INSERT INTO drive_sources(folder_id,name,status,recursive,writeback_enabled)
+            VALUES (?,?,?,?,?)
             ON CONFLICT(folder_id) DO UPDATE SET
               name=excluded.name,
               status='enabled',
               recursive=excluded.recursive,
+              writeback_enabled=excluded.writeback_enabled,
               last_error=NULL
             """,
-            (folder_id, display_name, "enabled", int(recursive)),
+            (folder_id, display_name, "enabled", int(recursive), int(writeback_enabled)),
         )
     return {"sources": list_drive_sources()}
 
@@ -178,7 +199,9 @@ def list_drive_sources() -> list[dict[str, Any]]:
             files = conn.execute(
                 """
                 SELECT f.drive_file_id,f.name,f.status,f.last_error,f.document_id,
-                       d.current_filename AS matched_filename
+                       f.writeback_status,
+                       d.current_filename AS matched_filename,
+                       d.document_type AS matched_document_type
                 FROM drive_files f
                 LEFT JOIN documents d ON d.id=f.document_id
                 WHERE f.source_id=?
@@ -378,10 +401,34 @@ def _download_and_process(service, source_id: int, item: dict[str, Any]) -> str:
     modified_time = item.get("modifiedTime")
     with get_connection() as conn:
         existing_drive = conn.execute(
-            "SELECT document_id,status FROM drive_files WHERE drive_file_id=? AND modified_time=?",
+            """
+            SELECT f.document_id,f.status,f.writeback_status,s.writeback_enabled
+            FROM drive_files f
+            JOIN drive_sources s ON s.id=f.source_id
+            WHERE f.drive_file_id=? AND f.modified_time=?
+            """,
             (file_id, modified_time),
         ).fetchone()
         if existing_drive and existing_drive["status"] in {"processed", "duplicate"}:
+            if (
+                existing_drive["status"] == "processed"
+                and existing_drive["writeback_enabled"]
+                and existing_drive["writeback_status"] != "complete"
+                and existing_drive["document_id"] is not None
+            ):
+                try:
+                    writeback_drive_document(int(existing_drive["document_id"]))
+                except Exception as exc:  # noqa: BLE001
+                    with get_connection() as conn:
+                        conn.execute(
+                            """
+                            UPDATE drive_files SET writeback_status='failed',last_error=?
+                            WHERE drive_file_id=?
+                            """,
+                            (str(exc)[:500], file_id),
+                        )
+                    logger.exception("Google Drive write-back retry failed for %s", file_id)
+                    return "failed"
             return "duplicates"
 
     try:
@@ -392,7 +439,8 @@ def _download_and_process(service, source_id: int, item: dict[str, Any]) -> str:
         with get_connection() as conn:
             duplicate = conn.execute("SELECT id FROM documents WHERE sha256=?", (file_hash,)).fetchone()
             if duplicate:
-                _upsert_drive_file(conn, source_id, item, str(local_path), "duplicate", int(duplicate["id"]))
+                _upsert_drive_file(conn, source_id, item, None, "duplicate", int(duplicate["id"]))
+                local_path.unlink(missing_ok=True)
                 return "duplicates"
         document_id = process_document(local_path, file_hash)
         with get_connection() as conn:
@@ -429,17 +477,19 @@ def _download_file(service, item: dict[str, Any]) -> Path:
     file_id = item["id"]
     name = Path(item.get("name") or file_id).name
     mime_type = item.get("mimeType")
-    extension = Path(name).suffix.lower()
-    request = None
-    if mime_type in GOOGLE_DOC_EXPORTS:
-        extension, export_mime = GOOGLE_DOC_EXPORTS[mime_type]
-        if not name.lower().endswith(extension):
-            name = f"{name}{extension}"
+    needs_content_detection = False
+    try:
+        name, export_mime = _drive_download_name(name, mime_type)
+    except ValueError:
+        if Path(name).suffix.lower() in SUPPORTED_EXTENSIONS:
+            raise
+        name = f"{name}.download"
+        export_mime = None
+        needs_content_detection = True
+    if export_mime:
         request = service.files().export_media(fileId=file_id, mimeType=export_mime)
-    elif extension in SUPPORTED_EXTENSIONS:
-        request = service.files().get_media(fileId=file_id)
     else:
-        raise ValueError(f"Unsupported Drive file type: {name}")
+        request = service.files().get_media(fileId=file_id)
 
     from googleapiclient.http import MediaIoBaseDownload
 
@@ -449,8 +499,115 @@ def _download_file(service, item: dict[str, Any]) -> Path:
         done = False
         while not done:
             _, done = downloader.next_chunk()
+    if needs_content_detection:
+        detected_extension = _detect_download_extension(target)
+        if detected_extension is None:
+            target.unlink(missing_ok=True)
+            raise ValueError(
+                f"Unsupported Drive file type: {item.get('name') or file_id} "
+                f"(MIME type: {mime_type or 'unknown'}; file content is not a supported document)"
+            )
+        downloaded_path = target
+        target = unique_path(downloaded_path.with_suffix(detected_extension))
+        downloaded_path.replace(target)
     encrypt_file_at_rest(target)
     return target
+
+
+def _detect_download_extension(path: Path) -> str | None:
+    with path.open("rb") as source:
+        header = source.read(8192)
+    if header.startswith(b"%PDF-"):
+        return ".pdf"
+    if header.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if header.startswith((b"II*\x00", b"MM\x00*")):
+        return ".tif"
+    try:
+        with ZipFile(path) as archive:
+            if "word/document.xml" in archive.namelist():
+                return ".docx"
+    except (BadZipFile, OSError):
+        pass
+    try:
+        text = header.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    if not text or "\x00" in text:
+        return None
+    if any(ord(character) < 32 and character not in "\r\n\t\f" for character in text):
+        return None
+    if re.match(r"\s*(?:<!doctype\s+html|<html\b)", text, flags=re.IGNORECASE):
+        return ".html"
+    return ".txt"
+
+
+def _drive_download_name(name: str, mime_type: str | None) -> tuple[str, str | None]:
+    extension = Path(name).suffix.lower()
+    if mime_type in GOOGLE_DOC_EXPORTS:
+        export_extension, export_mime = GOOGLE_DOC_EXPORTS[mime_type]
+        if not name.lower().endswith(export_extension):
+            name = f"{name}{export_extension}"
+        return name, export_mime
+    if extension in SUPPORTED_EXTENSIONS:
+        return name, None
+
+    inferred_extension = DRIVE_MIME_EXTENSIONS.get(str(mime_type or "").lower())
+    if inferred_extension not in SUPPORTED_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported Drive file type: {name} (MIME type: {mime_type or 'unknown'})"
+        )
+    stem = Path(name).stem if extension else name
+    return f"{stem}{inferred_extension}", None
+
+
+@contextmanager
+def materialize_drive_document(document_id: int) -> Iterator[Path]:
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT d.current_path,f.drive_file_id
+            FROM documents d
+            LEFT JOIN drive_files f ON f.document_id=d.id
+            WHERE d.id=?
+            """,
+            (document_id,),
+        ).fetchone()
+    if row is None:
+        raise FileNotFoundError(f"Document not found: {document_id}")
+
+    local_path = Path(row["current_path"])
+    if local_path.is_file():
+        with materialize_file(local_path) as readable_path:
+            yield readable_path
+        return
+    if not row["drive_file_id"]:
+        raise FileNotFoundError(f"Document file missing: {local_path}")
+
+    downloaded_path = download_drive_document(document_id)
+    try:
+        with materialize_file(downloaded_path) as readable_path:
+            yield readable_path
+    finally:
+        downloaded_path.unlink(missing_ok=True)
+
+
+def download_drive_document(document_id: int) -> Path:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT drive_file_id FROM drive_files WHERE document_id=?",
+            (document_id,),
+        ).fetchone()
+    if row is None:
+        raise FileNotFoundError(f"Document {document_id} is not linked to Google Drive")
+    service = _service()
+    item = service.files().get(
+        fileId=row["drive_file_id"],
+        fields="id,name,mimeType",
+    ).execute()
+    return _download_file(service, item)
 
 
 def _list_files(service, folder_id: str, *, recursive: bool) -> list[dict[str, Any]]:
@@ -523,8 +680,9 @@ def writeback_drive_document(document_id: int) -> dict[str, Any]:
     with get_connection() as conn:
         row = conn.execute(
             """
-            SELECT f.drive_file_id,f.parent_folder_id,f.writeback_status,f.mime_type,
-                   s.folder_id,s.writeback_enabled,d.current_filename,d.document_type,d.status
+            SELECT f.drive_file_id,f.writeback_status,f.mime_type,
+                   s.folder_id,s.writeback_enabled,d.current_filename,d.document_type,
+                   d.proposed_folder,d.status
             FROM drive_files f
             JOIN drive_sources s ON s.id=f.source_id
             JOIN documents d ON d.id=f.document_id
@@ -539,11 +697,17 @@ def writeback_drive_document(document_id: int) -> dict[str, Any]:
     if row["status"] not in {"processed", "approved", "corrected"}:
         raise ValueError("Only reviewed or automatically filed documents can be written back")
     if row["writeback_status"] == "complete":
+        _remove_local_drive_copies(document_id, row["drive_file_id"])
         return {"document_id": document_id, "status": "already_written_back"}
 
     service = _service()
-    parent_id = row["parent_folder_id"] or row["folder_id"]
-    category = get_doc_types().get(row["document_type"], {}).get("destination_folder", "Other")
+    parent_id = row["folder_id"]
+    proposed_category = Path(row["proposed_folder"]).name if row["proposed_folder"] else None
+    category = (
+        require_category(proposed_category)
+        if proposed_category
+        else get_doc_types().get(row["document_type"], {}).get("destination_folder", "Other")
+    )
     escaped_category = category.replace("\\", "\\\\").replace("'", "\\'")
     folders = service.files().list(
         q=(
@@ -591,6 +755,21 @@ def writeback_drive_document(document_id: int) -> dict[str, Any]:
             fields="id,name,parents",
         ).execute()
 
+    try:
+        _remove_local_drive_copies(document_id, row["drive_file_id"])
+    except OSError as exc:
+        with get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE drive_files SET writeback_status='failed',last_error=?
+                WHERE drive_file_id=?
+                """,
+                (str(exc)[:500], row["drive_file_id"]),
+            )
+        raise RuntimeError(
+            "The Drive file was organized, but its local document copy could not be removed"
+        ) from exc
+
     with get_connection() as conn:
         conn.execute(
             "UPDATE drive_files SET writeback_status='complete',last_error=NULL WHERE drive_file_id=?",
@@ -608,7 +787,35 @@ def writeback_drive_document(document_id: int) -> dict[str, Any]:
         "name": target_name,
         "folder": category,
         "status": "written_back",
+        "local_copy_removed": True,
     }
+
+
+def _remove_local_drive_copies(document_id: int, drive_file_id: str) -> None:
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT d.current_path,f.local_path
+            FROM documents d
+            JOIN drive_files f ON f.document_id=d.id
+            WHERE d.id=? AND f.drive_file_id=?
+            """,
+            (document_id, drive_file_id),
+        ).fetchone()
+    if row is None:
+        raise ValueError("Drive document link disappeared before local cleanup")
+
+    data_root = get_settings().data_dir.resolve()
+    paths = {Path(value).resolve() for value in (row["current_path"], row["local_path"]) if value}
+    for path in paths:
+        if not path.is_relative_to(data_root):
+            raise OSError(f"Refusing to remove a Drive document outside DocVault data storage: {path}")
+        path.unlink(missing_ok=True)
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE drive_files SET local_path=NULL WHERE drive_file_id=?",
+            (drive_file_id,),
+        )
 
 
 def _about() -> dict[str, Any]:

@@ -1,0 +1,207 @@
+:root {
+  --primary: #2c8178;
+  --primary-dark: #245a54;
+  --primary-soft: #e5f3f0;
+  color-scheme: light;
+  font-family: "Segoe UI", Arial, sans-serif;
+  color: #172033;
+  background: #f7faf9;
+}
+
+body {
+  width: 390px;
+  max-height: 640px;
+  margin: 0;
+  overflow-y: auto;
+}
+
+main {
+  padding: 16px;
+}
+
+header h1 {
+  margin: 0;
+  font-size: 20px;
+}
+
+header p,
+.muted,
+.privacy {
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+header p {
+  margin: 4px 0 14px;
+}
+
+section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #dbe2ef;
+}
+
+h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+label {
+  display: block;
+  margin: 10px 0 5px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+input,
+select,
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  background: #fff;
+  color: #172033;
+}
+
+textarea {
+  resize: vertical;
+  font: inherit;
+}
+
+code {
+  overflow-wrap: anywhere;
+}
+
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-weight: 400;
+}
+
+.check input {
+  width: auto;
+  margin: 1px 0 0;
+}
+
+.approval {
+  padding: 8px;
+  border-radius: 7px;
+  background: #fff7ed;
+  font-weight: 700;
+}
+
+button {
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px;
+  border: 0;
+  border-radius: 7px;
+  color: #fff;
+  background: var(--primary);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+button.secondary {
+  color: #334155;
+  background: #e2e8f0;
+}
+
+button:hover:not(:disabled) {
+  background: var(--primary-dark);
+}
+
+button.secondary:hover:not(:disabled) {
+  background: var(--primary-soft);
+  color: var(--primary-dark);
+}
+
+.button-row {
+  display: flex;
+  gap: 8px;
+}
+
+.button-row button {
+  flex: 1;
+}
+
+.list {
+  display: grid;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.card {
+  padding: 10px;
+  border: 1px solid #dbe2ef;
+  border-radius: 8px;
+  background: #fff;
+  overflow-wrap: anywhere;
+}
+
+.card p {
+  margin: 6px 0;
+  font-size: 12px;
+}
+
+.card label {
+  margin-top: 8px;
+}
+
+.file-result {
+  border-top: 1px solid #eef2f7;
+  padding-top: 5px;
+}
+
+.error-text,
+#status[data-kind="error"] {
+  color: #b42318;
+}
+
+#status {
+  min-height: 18px;
+  margin: 10px 0 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+#status[data-kind="success"] {
+  color: #166534;
+}
+
+.page-title {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+details {
+  margin-top: 14px;
+}
+
+summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ocr pre {
+  max-height: 130px;
+  overflow: auto;
+  white-space: pre-wrap;
+  font: 11px/1.4 "Segoe UI", Arial, sans-serif;
+}
+
+.privacy {
+  margin: 12px 0 0;
+}

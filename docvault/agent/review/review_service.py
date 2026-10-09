@@ -6,7 +6,8 @@ import re
 from typing import Any
 
 from docvault.agent.core.audit import write_audit
-from docvault.agent.core.config import get_settings
+from docvault.agent.core.categories import require_category
+from docvault.agent.core.config import get_doc_types, get_settings
 from docvault.agent.core.database import get_connection, json_dumps, row_to_dict
 from docvault.agent.core.privacy import mask_aadhaar, mask_sensitive_document_payload
 from docvault.agent.email_service import queue_automatic_email_actions
@@ -80,15 +81,22 @@ def correct_document(document_id: int, correction: dict[str, Any]) -> dict[str, 
         doc_type = correction.get("document_type")
         filename = correction.get("filename")
         folder = correction.get("folder")
+        destination_category = correction.get("destination_category")
         fields = correction.get("fields") or {}
         tags = correction.get("tags") or []
         row = conn.execute("SELECT * FROM documents WHERE id=?", (document_id,)).fetchone()
         if row is None:
             raise ValueError(f"Document not found: {document_id}")
         corrected_type = doc_type or row["document_type"]
-        if doc_type or filename or folder:
+        if destination_category:
+            destination_category = require_category(destination_category)
+        if doc_type or filename or folder or destination_category:
             source_folder = Path(row["original_path"]).parent
-            destination_dir = _local_category_folder(folder, corrected_type, source_folder)
+            destination_dir = _local_category_folder(
+                destination_category or folder,
+                corrected_type,
+                source_folder,
+            )
             target_filename = filename or row["proposed_filename"] or row["current_filename"]
             if Path(target_filename).name != target_filename:
                 raise ValueError("Filename must not contain a folder path")
@@ -124,7 +132,14 @@ def correct_document(document_id: int, correction: dict[str, Any]) -> dict[str, 
             INSERT INTO corrections(document_id,corrected_type,corrected_fields_json,corrected_filename,corrected_folder,corrected_tags_json)
             VALUES (?,?,?,?,?,?)
             """,
-            (document_id, doc_type, json_dumps(fields), filename, folder, json_dumps(tags)),
+            (
+                document_id,
+                doc_type,
+                json_dumps(fields),
+                filename,
+                destination_category or folder,
+                json_dumps(tags),
+            ),
         )
         conn.execute("UPDATE documents SET status='corrected', modified_at=CURRENT_TIMESTAMP WHERE id=?", (document_id,))
         current = conn.execute(
@@ -183,6 +198,11 @@ def _review_payload(conn, document_id: int) -> dict[str, Any]:
     payload["tags"] = [r["name"] for r in conn.execute(
         "SELECT t.name FROM tags t JOIN document_tags dt ON dt.tag_id=t.id WHERE dt.document_id=?", (document_id,)
     )]
+    drive_file = conn.execute(
+        "SELECT drive_file_id FROM drive_files WHERE document_id=?",
+        (document_id,),
+    ).fetchone()
+    payload["drive_file_id"] = drive_file["drive_file_id"] if drive_file else None
     text = conn.execute("SELECT text FROM ocr_text WHERE document_id=? ORDER BY page_number LIMIT 1", (document_id,)).fetchone()
     payload["ocr_preview"] = text["text"][:500] if text else ""
     return mask_sensitive_document_payload(payload)

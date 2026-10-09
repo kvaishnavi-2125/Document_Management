@@ -21,11 +21,11 @@ class DocVaultApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF4F46E5),
+          seedColor: const Color(0xFF2C8178),
           brightness: Brightness.light,
         ),
         useMaterial3: true,
-        scaffoldBackgroundColor: const Color(0xFFF5F7FF),
+        scaffoldBackgroundColor: const Color(0xFFF7FAF9),
         fontFamily: 'Segoe UI',
         cardTheme: const CardThemeData(
           elevation: 0,
@@ -192,8 +192,24 @@ class ApiClient {
         ? <String, dynamic>{}
         : jsonDecode(response.body) as Map<String, dynamic>;
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception(data['detail']?.toString() ??
-          'Request failed: ${response.statusCode}');
+      final detail = data['detail'];
+      final message = switch (detail) {
+        String value => value,
+        List values => values.whereType<Map<String, dynamic>>().map((item) {
+            final location = item['loc'] as List<dynamic>? ?? [];
+            final field = location.isEmpty
+                ? 'Request'
+                : location.last.toString().replaceAll('_', ' ');
+            final description = item['msg']?.toString() ?? 'is invalid';
+            return '$field: $description';
+          }).join('; '),
+        _ => null,
+      };
+      throw Exception(
+        message == null || message.isEmpty
+            ? 'Request failed: ${response.statusCode}'
+            : message,
+      );
     }
     return data;
   }
@@ -217,6 +233,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final floatingChatScrollController = ScrollController();
 
   bool loading = false;
+  bool testingEmailConnection = false;
   String message = 'Connect to DocVault to begin.';
   Map<String, dynamic>? status;
   Map<String, dynamic>? dashboardData;
@@ -373,11 +390,41 @@ class _HomeScreenState extends State<HomeScreen> {
       setMessage('Paste a Google Drive folder URL or folder ID first.');
       return;
     }
+    final organizeInDrive = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Approve Google Drive folder?'),
+        content: const Text(
+          'DocVault checks this folder and its subfolders every two minutes. If enabled, supported files are classified, renamed, and moved into category folders in Drive. Files needing review stay in their current Drive folder until you approve them. DocVault uses an encrypted local working copy while processing, then removes it after a successful Drive move; searchable OCR text, fields, and tags remain in DocVault’s encrypted local index.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, null),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Import only'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Approve & auto-organize'),
+          ),
+        ],
+      ),
+    );
+    if (organizeInDrive == null) return;
     await runTask(() async {
-      await api.postJson('/api/drive/sources', {'folder': value});
+      await api.postJson('/api/drive/sources', {
+        'folder': value,
+        'recursive': true,
+        'writeback_enabled': organizeInDrive,
+      });
       driveFolderController.clear();
       await refreshAll(silent: true);
-      setMessage('Google Drive folder approved.');
+      setMessage(organizeInDrive
+          ? 'Drive folder approved. Auto-organization will begin on the next sync.'
+          : 'Drive folder approved for import only.');
     });
   }
 
@@ -416,12 +463,20 @@ class _HomeScreenState extends State<HomeScreen> {
                     itemBuilder: (context, index) {
                       final file = files[index];
                       final status = file['status']?.toString() ?? 'unknown';
+                      final writebackStatus =
+                          file['writeback_status']?.toString() ?? '';
                       final matchedFilename =
                           file['matched_filename']?.toString() ?? '';
                       final error = file['last_error']?.toString() ?? '';
                       final detail = switch (status) {
                         'duplicate' when matchedFilename.isNotEmpty =>
                           'Same content as $matchedFilename',
+                        'processed'
+                            when writebackStatus == 'failed' &&
+                                error.isNotEmpty =>
+                          'Drive organization failed: $error',
+                        'processed' when writebackStatus == 'complete' =>
+                          'Organized in Drive; local document copy removed',
                         'processed' => 'Imported to the DocVault library',
                         'failed' when error.isNotEmpty => error,
                         _ => status,
@@ -453,10 +508,12 @@ class _HomeScreenState extends State<HomeScreen> {
                         trailing: Text(
                           status == 'duplicate'
                               ? 'Duplicate'
-                              : status.isEmpty
-                                  ? 'Unknown'
-                                  : status[0].toUpperCase() +
-                                      status.substring(1),
+                              : writebackStatus == 'failed'
+                                  ? 'Drive error'
+                                  : status.isEmpty
+                                      ? 'Unknown'
+                                      : status[0].toUpperCase() +
+                                          status.substring(1),
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
@@ -515,7 +572,7 @@ class _HomeScreenState extends State<HomeScreen> {
         builder: (context) => AlertDialog(
           title: const Text('Allow Google Drive write-back?'),
           content: const Text(
-            'Automatically organized or approved imported files will be renamed and moved into category folders in Drive. Existing files are not deleted. Reconnect Drive if prompted to grant write access.',
+            'Automatically classified or approved imported files will be renamed and moved into category folders in Drive. After the move succeeds, DocVault deletes its encrypted local document copy. Searchable OCR text, fields, and tags remain in the encrypted local index. Files needing review remain in their current Drive folder until approved. Reconnect Drive if prompted to grant write access.',
           ),
           actions: [
             TextButton(
@@ -538,8 +595,8 @@ class _HomeScreenState extends State<HomeScreen> {
       });
       await refreshAll(silent: true);
       setMessage(enabled
-          ? 'Drive write-back enabled for this source.'
-          : 'Drive write-back disabled for this source.');
+          ? 'Drive auto-organization enabled for this source.'
+          : 'Drive auto-organization disabled for this source.');
     });
   }
 
@@ -566,6 +623,8 @@ class _HomeScreenState extends State<HomeScreen> {
           text: settings['digest_recipient']?.toString() ?? ''),
     };
     var starttls = settings['starttls'] != false;
+    String? dialogError;
+    var saving = false;
     final save = await showDialog<bool>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -576,6 +635,13 @@ class _HomeScreenState extends State<HomeScreen> {
             height: 560,
             child: ListView(
               children: [
+                if (dialogError != null) ...[
+                  Text(
+                    dialogError!,
+                    style: const TextStyle(color: Color(0xFFB42318)),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 const Text('SMTP delivery (TLS is required)'),
                 textField(controllers['smtp_host']!, 'SMTP host'),
                 const SizedBox(height: 8),
@@ -616,43 +682,102 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(context, false),
+              onPressed: saving ? null : () => Navigator.pop(context, false),
               child: const Text('Cancel'),
             ),
             FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Save encrypted settings'),
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final smtpHost = controllers['smtp_host']!.text.trim();
+                      final sender = controllers['sender']!.text.trim();
+                      final smtpPort =
+                          int.tryParse(controllers['smtp_port']!.text) ?? -1;
+                      final imapPort =
+                          int.tryParse(controllers['imap_port']!.text) ?? -1;
+                      final imapHost = controllers['imap_host']!.text.trim();
+                      String? validationError;
+                      if (smtpHost.isEmpty) {
+                        validationError = 'Enter an SMTP host.';
+                      } else if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+                          .hasMatch(sender)) {
+                        validationError = 'Enter a valid sender email address.';
+                      } else if (smtpPort < 1 || smtpPort > 65535) {
+                        validationError = 'Enter an SMTP port from 1 to 65535.';
+                      } else if (imapPort < 1 || imapPort > 65535) {
+                        validationError = 'Enter an IMAP port from 1 to 65535.';
+                      } else if (imapHost.isNotEmpty &&
+                          controllers['imap_username']!.text.trim().isEmpty) {
+                        validationError =
+                            'Enter an IMAP username or leave the IMAP host blank.';
+                      }
+                      if (validationError != null) {
+                        setDialogState(() => dialogError = validationError);
+                        return;
+                      }
+                      setDialogState(() {
+                        dialogError = null;
+                        saving = true;
+                      });
+                      try {
+                        final payload = {
+                          for (final key in controllers.keys)
+                            key: controllers[key]!.text.trim(),
+                          'smtp_port': smtpPort,
+                          'imap_port': imapPort,
+                          'starttls': starttls,
+                        };
+                        final saved =
+                            await api.putJson('/api/email/config', payload);
+                        if (!mounted || !context.mounted) return;
+                        setState(() => emailData = saved);
+                        setMessage(
+                            'Email settings saved using Windows account-bound encryption.');
+                        Navigator.pop(context, true);
+                      } catch (error) {
+                        if (!context.mounted) return;
+                        setDialogState(() {
+                          dialogError = error.toString().replaceFirst(
+                                RegExp(r'^Exception: '),
+                                '',
+                              );
+                          saving = false;
+                        });
+                      }
+                    },
+              child: Text(saving ? 'Saving…' : 'Save encrypted settings'),
             ),
           ],
         ),
       ),
     );
-    if (save == true) {
-      await runTask(() async {
-        final payload = {
-          for (final key in controllers.keys)
-            key: controllers[key]!.text.trim(),
-          'smtp_port': int.tryParse(controllers['smtp_port']!.text) ?? 587,
-          'imap_port': int.tryParse(controllers['imap_port']!.text) ?? 993,
-          'starttls': starttls,
-        };
-        await api.putJson('/api/email/config', payload);
-        emailData = await api.getJson('/api/email/config');
-        if (mounted) setState(() {});
-        setMessage(
-            'Email settings saved using Windows account-bound encryption.');
-      });
-    }
+    if (save == true && mounted) setState(() {});
     for (final controller in controllers.values) {
       controller.dispose();
     }
   }
 
   Future<void> testEmail() async {
-    await runTask(() async {
+    if (testingEmailConnection) return;
+    setState(() => testingEmailConnection = true);
+    String? failure;
+    try {
       await api.postJson('/api/email/test', {});
-      setMessage('SMTP connection test succeeded.');
-    });
+    } catch (error) {
+      failure = error.toString().replaceFirst(RegExp(r'^Exception: '), '');
+    }
+    if (!mounted) return;
+    setState(() => testingEmailConnection = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(failure == null
+            ? 'SMTP connection test succeeded.'
+            : 'Email connection failed: $failure'),
+        backgroundColor:
+            failure == null ? const Color(0xFF2C8178) : const Color(0xFFB42318),
+        duration: const Duration(seconds: 8),
+      ),
+    );
   }
 
   Future<void> syncEmailIntake() async {
@@ -1060,15 +1185,11 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     } catch (error) {
       if (!mounted) return;
-      final rawError = error.toString();
-      final friendlyError = rawError
-              .contains('Local document retrieval is disabled')
-          ? 'The DocVault assistant is turned off. Enable local document search in the backend settings, then restart DocVault.'
-          : 'I couldn’t search your documents just now. Check that DocVault is running and try again.';
       setState(() {
         chatMessages.add({
           'role': 'assistant',
-          'content': friendlyError,
+          'content':
+              'I couldn’t search your documents just now. Check that DocVault is running and try again.',
           'sources': <dynamic>[],
           'error': true,
         });
@@ -1132,8 +1253,8 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
           Material(
             elevation: 8,
-            shadowColor: const Color(0x553B5BDB),
-            color: const Color(0xFF0758D4),
+            shadowColor: const Color(0x552C8178),
+            color: const Color(0xFF2C8178),
             borderRadius: BorderRadius.circular(18),
             child: InkWell(
               borderRadius: BorderRadius.circular(18),
@@ -1156,7 +1277,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       child: const Icon(
                         Icons.smart_toy_rounded,
-                        color: Color(0xFF0758D4),
+                        color: Color(0xFF2C8178),
                         size: 23,
                       ),
                     ),
@@ -1197,7 +1318,7 @@ class _HomeScreenState extends State<HomeScreen> {
         children: [
           Container(
             padding: const EdgeInsets.fromLTRB(16, 13, 10, 13),
-            color: const Color(0xFF0758D4),
+            color: const Color(0xFF2C8178),
             child: Row(
               children: [
                 const Icon(Icons.smart_toy_rounded, color: Colors.white),
@@ -1217,7 +1338,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       Text(
                         'Answers from your documents',
                         style:
-                            TextStyle(color: Color(0xFFDCE8FF), fontSize: 11),
+                            TextStyle(color: Color(0xFFE5F3F0), fontSize: 11),
                       ),
                     ],
                   ),
@@ -1846,8 +1967,8 @@ class _HomeScreenState extends State<HomeScreen> {
         color: Colors.transparent,
         child: ListTile(
           selected: selected,
-          selectedColor: const Color(0xFF4338CA),
-          selectedTileColor: const Color(0xFFEEF2FF),
+          selectedColor: const Color(0xFF2C8178),
+          selectedTileColor: const Color(0xFFE5F3F0),
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           leading: Icon(icon, size: 21),
@@ -1863,7 +1984,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFFF7F8FC),
+      backgroundColor: const Color(0xFFF7FAF9),
       body: SafeArea(
         child: Stack(
           children: [
@@ -2085,7 +2206,7 @@ class _HomeScreenState extends State<HomeScreen> {
           width: double.infinity,
           padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
           decoration: BoxDecoration(
-            color: const Color(0xFFEEF2FF),
+            color: const Color(0xFFE5F3F0),
             borderRadius: BorderRadius.circular(18),
           ),
           child: Row(
@@ -2098,7 +2219,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         style: TextStyle(
                             fontSize: 23,
                             fontWeight: FontWeight.w800,
-                            color: Color(0xFF1E1B4B))),
+                            color: Color(0xFF245A54))),
                     SizedBox(height: 5),
                     Text(
                         'Add a folder to sort documents automatically, or upload one to get started.',
@@ -2164,7 +2285,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, size: 17, color: const Color(0xFF6366F1)),
+        Icon(icon, size: 17, color: const Color(0xFF2C8178)),
         const SizedBox(width: 7),
         Text(value,
             style: const TextStyle(
@@ -2185,9 +2306,9 @@ class _HomeScreenState extends State<HomeScreen> {
             Container(
               padding: const EdgeInsets.all(16),
               decoration: const BoxDecoration(
-                  color: Color(0xFFEEF2FF), shape: BoxShape.circle),
+                  color: Color(0xFFE5F3F0), shape: BoxShape.circle),
               child: const Icon(Icons.folder_open_outlined,
-                  size: 32, color: Color(0xFF4F46E5)),
+                  size: 32, color: Color(0xFF2C8178)),
             ),
             const SizedBox(height: 14),
             const Text('Start with a folder or a document',
@@ -2284,10 +2405,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 width: 46,
                 height: 46,
                 decoration: BoxDecoration(
-                  color: const Color(0xFFEFF2FF),
+                  color: const Color(0xFFE5F3F0),
                   borderRadius: BorderRadius.circular(14),
                 ),
-                child: Icon(icon, color: const Color(0xFF4F46E5)),
+                child: Icon(icon, color: const Color(0xFF2C8178)),
               ),
               const SizedBox(width: 14),
               Expanded(
@@ -2450,7 +2571,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           borderRadius: BorderRadius.circular(16),
                           border: Border.all(
                               color: enabled
-                                  ? const Color(0xFFD7E4FF)
+                                  ? const Color(0xFFC8E3DE)
                                   : const Color(0xFFF3D6D6)),
                         ),
                         child: Row(
@@ -2459,7 +2580,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               padding: const EdgeInsets.all(10),
                               decoration: BoxDecoration(
                                 color: enabled
-                                    ? const Color(0xFFE0EAFF)
+                                    ? const Color(0xFFE5F3F0)
                                     : const Color(0xFFFFE4E6),
                                 borderRadius: BorderRadius.circular(12),
                               ),
@@ -2468,7 +2589,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                       ? Icons.folder_open_outlined
                                       : Icons.pause_circle_outline,
                                   color: enabled
-                                      ? const Color(0xFF3366FF)
+                                      ? const Color(0xFF2C8178)
                                       : const Color(0xFFB42318)),
                             ),
                             const SizedBox(width: 12),
@@ -2495,12 +2616,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                               : const Color(0xFFB42318)),
                                       _miniBadge(
                                           'Seen ${item['files_seen'] ?? 0}',
-                                          const Color(0xFFEFF6FF),
-                                          const Color(0xFF1D4ED8)),
+                                          const Color(0xFFE5F3F0),
+                                          const Color(0xFF2C8178)),
                                       _miniBadge(
                                           'Queued ${item['files_queued'] ?? 0}',
-                                          const Color(0xFFF5F3FF),
-                                          const Color(0xFF6D28D9)),
+                                          const Color(0xFFE5F3F0),
+                                          const Color(0xFF2C8178)),
                                       _miniBadge(
                                           'Duplicates ${item['duplicate_skipped'] ?? 0}',
                                           const Color(0xFFFFF7ED),
@@ -2790,12 +2911,12 @@ class _HomeScreenState extends State<HomeScreen> {
                           children: [
                             _miniBadge(
                                 'Seen ${source['files_seen'] ?? 0}',
-                                const Color(0xFFEFF6FF),
-                                const Color(0xFF1D4ED8)),
+                                const Color(0xFFE5F3F0),
+                                const Color(0xFF2C8178)),
                             _miniBadge(
                                 'Downloaded ${source['files_downloaded'] ?? 0}',
-                                const Color(0xFFF5F3FF),
-                                const Color(0xFF6D28D9)),
+                                const Color(0xFFE5F3F0),
+                                const Color(0xFF2C8178)),
                             _miniBadge(
                                 'Dup ${source['duplicate_skipped'] ?? 0}',
                                 const Color(0xFFFFF7ED),
@@ -2823,15 +2944,18 @@ class _HomeScreenState extends State<HomeScreen> {
                         Row(
                           children: [
                             Expanded(
-                              child: SwitchListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                title: const Text('Subfolders',
-                                    style: TextStyle(fontSize: 11)),
-                                value: source['recursive'] == true ||
-                                    source['recursive'] == 1,
-                                onChanged: (value) =>
-                                    setDriveSourceRecursive(folderId, value),
+                              child: Material(
+                                color: Colors.transparent,
+                                child: SwitchListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  title: const Text('Subfolders',
+                                      style: TextStyle(fontSize: 11)),
+                                  value: source['recursive'] == true ||
+                                      source['recursive'] == 1,
+                                  onChanged: (value) =>
+                                      setDriveSourceRecursive(folderId, value),
+                                ),
                               ),
                             ),
                             IconButton(
@@ -2845,15 +2969,18 @@ class _HomeScreenState extends State<HomeScreen> {
                         Row(
                           children: [
                             Expanded(
-                              child: SwitchListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                title: const Text('Write changes to Drive',
-                                    style: TextStyle(fontSize: 11)),
-                                value: source['writeback_enabled'] == true ||
-                                    source['writeback_enabled'] == 1,
-                                onChanged: (value) =>
-                                    setDriveSourceWriteback(folderId, value),
+                              child: Material(
+                                color: Colors.transparent,
+                                child: SwitchListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  title: const Text('Auto-organize in Drive',
+                                      style: TextStyle(fontSize: 11)),
+                                  value: source['writeback_enabled'] == true ||
+                                      source['writeback_enabled'] == 1,
+                                  onChanged: (value) =>
+                                      setDriveSourceWriteback(folderId, value),
+                                ),
                               ),
                             ),
                           ],
@@ -3043,9 +3170,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   children: [
                     const Expanded(
                       child: Text(
-                        'Answers are grounded in locally indexed document text and include source excerpts. '
-                        'Enable DOCVAULT_LOCAL_ASSISTANT_ENABLED in the backend; optional generated answers '
-                        'require a local Ollama model and DOCVAULT_LOCAL_GENERATION_ENABLED.',
+                        'Answers use documents indexed on this computer and include matching excerpts. '
+                        'Local search works without an AI model. Optional generated answers require '
+                        'a local Ollama model and DOCVAULT_LOCAL_GENERATION_ENABLED.',
                       ),
                     ),
                     TextButton.icon(
@@ -3104,7 +3231,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 padding: const EdgeInsets.all(14),
                                 decoration: BoxDecoration(
                                   color: isUser
-                                      ? const Color(0xFFE8EAFE)
+                                      ? const Color(0xFFE5F3F0)
                                       : Colors.white,
                                   borderRadius: BorderRadius.circular(14),
                                   border: Border.all(
@@ -3229,15 +3356,18 @@ class _HomeScreenState extends State<HomeScreen> {
               _settingsTile('Privacy',
                   'Files and credentials are protected for this Windows account'),
               const Divider(),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Email import and sending'),
-                subtitle: Text(emailData['configured'] == true
-                    ? 'Set up · email import ${emailData['imap_enabled'] == true ? 'on' : 'off'}'
-                    : 'Not configured'),
-                trailing: OutlinedButton(
-                  onPressed: configureEmail,
-                  child: const Text('Set up'),
+              Material(
+                color: Colors.transparent,
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Email import and sending'),
+                  subtitle: Text(emailData['configured'] == true
+                      ? 'Set up · email import ${emailData['imap_enabled'] == true ? 'on' : 'off'}'
+                      : 'Not configured'),
+                  trailing: OutlinedButton(
+                    onPressed: configureEmail,
+                    child: const Text('Set up'),
+                  ),
                 ),
               ),
               Wrap(
@@ -3245,10 +3375,20 @@ class _HomeScreenState extends State<HomeScreen> {
                 runSpacing: 8,
                 children: [
                   OutlinedButton.icon(
-                    onPressed:
-                        emailData['configured'] == true ? testEmail : null,
-                    icon: const Icon(Icons.wifi_tethering_outlined),
-                    label: const Text('Check email connection'),
+                    onPressed: emailData['configured'] == true &&
+                            !testingEmailConnection
+                        ? testEmail
+                        : null,
+                    icon: testingEmailConnection
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.wifi_tethering_outlined),
+                    label: Text(testingEmailConnection
+                        ? 'Testing connection…'
+                        : 'Check email connection'),
                   ),
                   OutlinedButton.icon(
                     onPressed: emailData['imap_enabled'] == true
@@ -3329,7 +3469,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   child: Row(
                     children: [
-                      Icon(icon, color: const Color(0xFF4F46E5)),
+                      Icon(icon, color: const Color(0xFF2C8178)),
                       const SizedBox(width: 12),
                       Expanded(
                           child: Text(row['name']?.toString() ?? 'Unknown',
@@ -3362,7 +3502,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   clipBehavior: Clip.antiAlias,
                   child: ListTile(
                     leading: const Icon(Icons.event_available_outlined,
-                        color: Color(0xFF8B5CF6)),
+                        color: Color(0xFF2C8178)),
                     title:
                         Text(row['current_filename']?.toString() ?? 'Document'),
                     subtitle: Text(
@@ -3398,11 +3538,11 @@ class _HomeScreenState extends State<HomeScreen> {
                       width: 34,
                       height: 34,
                       decoration: BoxDecoration(
-                        color: const Color(0xFFE0E7FF),
+                        color: const Color(0xFFE5F3F0),
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: const Icon(Icons.bolt_outlined,
-                          size: 18, color: Color(0xFF4F46E5)),
+                          size: 18, color: Color(0xFF2C8178)),
                     ),
                     const SizedBox(width: 10),
                     Expanded(
@@ -3490,7 +3630,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
           return Material(
             color: selectedDocumentId == id
-                ? const Color(0xFFEEF2FF)
+                ? const Color(0xFFE5F3F0)
                 : Colors.white,
             borderRadius: BorderRadius.circular(14),
             child: InkWell(
@@ -3504,11 +3644,11 @@ class _HomeScreenState extends State<HomeScreen> {
                       width: 46,
                       height: 46,
                       decoration: BoxDecoration(
-                        color: const Color(0xFFE0E7FF),
+                        color: const Color(0xFFE5F3F0),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: const Icon(Icons.insert_drive_file_outlined,
-                          color: Color(0xFF4F46E5)),
+                          color: Color(0xFF2C8178)),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -3782,7 +3922,7 @@ class _HomeScreenState extends State<HomeScreen> {
       'GREEN' => const Color(0xFF18864B),
       'YELLOW' => const Color(0xFFA66F00),
       'RED' => const Color(0xFFB42318),
-      'CONFIRMED' => const Color(0xFF0F766E),
+      'CONFIRMED' => const Color(0xFF2C8178),
       _ => const Color(0xFF64748B),
     };
 
@@ -3824,7 +3964,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: Color(0xFF6366F1)),
+          borderSide: const BorderSide(color: Color(0xFF2C8178)),
         ),
       ),
     );

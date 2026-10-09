@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from pathlib import Path
 import smtplib
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from docvault.agent.cloud.google_drive import materialize_drive_document
 from docvault.agent.core.config import get_doc_types
 from docvault.agent.core.database import get_connection
 from docvault.agent.core.protection import read_file_bytes
@@ -92,17 +92,17 @@ def send_document(document_id: int, payload: SendDocumentPayload):
         ).fetchone()
     if row is None:
         raise HTTPException(404, "Document not found")
-    path = Path(row["current_path"])
-    if not path.is_file():
-        raise HTTPException(404, "Document file missing")
     try:
-        content = read_file_bytes(path)
+        with materialize_drive_document(document_id) as path:
+            content = read_file_bytes(path)
         send_message(
             payload.recipient,
             payload.subject,
             payload.body,
             attachments=[(row["current_filename"], content)],
         )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Document file missing") from exc
     except (ValueError, RuntimeError, OSError, smtplib.SMTPException) as exc:
         raise HTTPException(502, str(exc)) from exc
     return {"document_id": document_id, "status": "sent"}

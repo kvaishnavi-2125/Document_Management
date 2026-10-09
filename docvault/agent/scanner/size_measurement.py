@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
+import fitz
 import numpy as np
 from PIL import Image
 
@@ -18,7 +19,19 @@ KNOWN_SIZES = {
 def measure_document_size(image_path: Path, dpi: int | tuple[int, int] | None = None) -> dict:
     suffix = image_path.suffix.lower()
     if suffix == ".pdf":
-        return {"size_class": "UNKNOWN", "width_mm": None, "height_mm": None, "confidence": 0.0}
+        with fitz.open(image_path) as document:
+            if not document.page_count:
+                return {"size_class": "UNKNOWN", "width_mm": None, "height_mm": None, "confidence": 0.0}
+            rect = document[0].rect
+        dimensions = sorted((rect.width * 25.4 / 72, rect.height * 25.4 / 72))
+        width_mm, height_mm = dimensions
+        size_class, confidence = classify_size(width_mm, height_mm)
+        return {
+            "size_class": size_class,
+            "width_mm": round(width_mm, 2),
+            "height_mm": round(height_mm, 2),
+            "confidence": confidence,
+        }
     image = cv2.imread(str(image_path))
     if image is None:
         raise ValueError(f"Unreadable image: {image_path}")

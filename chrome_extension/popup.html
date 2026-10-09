@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>DocVault Drive Organizer</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>DocVault</h1>
+        <p>Google Drive smart organizer</p>
+      </header>
+
+      <section>
+        <h2>Connection</h2>
+        <label for="backend">Local DocVault API</label>
+        <input id="backend" type="url" value="http://127.0.0.1:8000" autocomplete="url">
+
+        <label for="token">API token</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false">
+        <button id="save-settings" class="secondary" type="button">Save connection</button>
+      </section>
+
+      <section>
+        <h2>Drive folder</h2>
+        <p id="drive-connection" class="muted">Checking Google Drive connection…</p>
+        <button id="connect-drive" class="secondary" type="button">Connect Google Drive</button>
+        <label for="folder">Folder URL or ID</label>
+        <input id="folder" type="url" placeholder="https://drive.google.com/drive/folders/…">
+        <label class="check"><input id="recursive" type="checkbox" checked> Include subfolders</label>
+        <label class="check approval">
+          <input id="approve-writeback" type="checkbox">
+          I approve DocVault renaming and moving files in this Drive folder.
+        </label>
+        <button id="add-readonly" class="secondary" type="button">Add as read-only source</button>
+        <button id="add-organize" type="button" disabled>Approve &amp; organize this folder</button>
+        <div class="button-row">
+          <button id="sync-drive" type="button">Sync now</button>
+          <button id="refresh-drive" class="secondary" type="button">Refresh</button>
+        </div>
+        <div id="sources" class="list"></div>
+      </section>
+
+      <section>
+        <h2>Human review</h2>
+        <p class="muted">Correct the suggested type or filename, or approve the current suggestion. Approval writes the result back to Drive when enabled for its source.</p>
+        <div id="review-items" class="list"></div>
+      </section>
+
+      <section>
+        <h2>Drive naming and vocabulary</h2>
+        <p class="muted">These settings affect future scans and Drive syncs. Leave the template blank to use the built-in template. Add one custom keyword per line.</p>
+        <label for="custom-document-type">Document type</label>
+        <select id="custom-document-type"></select>
+        <label for="filename-template">Filename template</label>
+        <input id="filename-template" type="text" maxlength="200" placeholder="PAN_{pan_number}">
+        <p class="muted">Use fields supported by this document type, for example <code>MarkSheet_{student_name}_{examination}_{year}</code>.</p>
+        <label for="custom-keywords">Additional classifier keywords</label>
+        <textarea id="custom-keywords" rows="5" maxlength="5000" placeholder="One phrase per line"></textarea>
+        <button id="save-document-settings" type="button">Save naming and vocabulary</button>
+      </section>
+
+      <details>
+        <summary>Clip a web page instead</summary>
+        <div id="page-title" class="page-title">Current page not loaded</div>
+        <button id="clip" type="button">Save current page to library</button>
+      </details>
+      <p id="status" role="status" aria-live="polite"></p>
+      <p class="privacy">The extension talks only to DocVault on this computer. Drive OAuth is handled by DocVault; your Google token is not stored in Chrome.</p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

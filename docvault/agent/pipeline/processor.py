@@ -169,6 +169,12 @@ def process_document(
             if folder_override is not None
             else route_folder(effective_type, destination_base)
         )
+        expiry_field = fields.get("expiry_date") or fields.get("date_of_expiry")
+        expiry_date = (
+            expiry_field.value
+            if expiry_field and getattr(expiry_field, "validated", False)
+            else None
+        )
         tags = tags_for(effective_type)
         if location is not None:
             normalized_location = " ".join(location.split())
@@ -180,7 +186,7 @@ def process_document(
                 """
                 UPDATE documents SET document_type=?, language=?, classification_confidence=?, decision=?, status=?,
                 processed_at=CURRENT_TIMESTAMP, modified_at=CURRENT_TIMESTAMP, proposed_filename=?, proposed_folder=?,
-                evidence_json=?, size_class=?, size_width_mm=?, size_height_mm=?, size_confidence=?
+                expiry_date=?, evidence_json=?, size_class=?, size_width_mm=?, size_height_mm=?, size_confidence=?
                 WHERE id=?
                 """,
                 (
@@ -191,6 +197,7 @@ def process_document(
                     _status_for_decision(str(decision["decision"])),
                     proposed_filename,
                     str(proposed_folder),
+                    expiry_date,
                     json_dumps(evidence),
                     size_info.get("size_class"),
                     size_info.get("width_mm"),

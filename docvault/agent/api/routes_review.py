@@ -17,6 +17,7 @@ class CorrectionPayload(BaseModel):
     fields: dict[str, Any] = {}
     filename: str | None = None
     folder: str | None = None
+    destination_category: str | None = None
     tags: list[str] = []
 
 

@@ -160,6 +160,16 @@ CREATE TABLE IF NOT EXISTS drive_sources (
   sync_processed INTEGER NOT NULL DEFAULT 0,
   sync_current_file TEXT
 );
+CREATE TABLE IF NOT EXISTS custom_drive_categories (
+  name TEXT PRIMARY KEY,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS document_customizations (
+  document_type TEXT PRIMARY KEY,
+  filename_template TEXT,
+  keywords_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS drive_files (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   drive_file_id TEXT NOT NULL UNIQUE,

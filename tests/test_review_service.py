@@ -104,6 +104,31 @@ def test_correcting_folder_records_and_uses_original_local_path(review_store):
     assert corrected["proposed_folder"] == str(local_folder / "Reviewed")
 
 
+def test_correcting_drive_destination_category_keeps_classification_type(review_store):
+    _, local_folder, source, document_id = review_store
+
+    corrected = review_service.correct_document(
+        document_id,
+        {"destination_category": "Education", "filename": "Degree_Riya.pdf"},
+    )
+
+    expected = local_folder / "Education" / "Degree_Riya.pdf"
+    assert expected.is_file()
+    assert not source.exists()
+    assert corrected["document_type"] == "identity"
+    assert corrected["proposed_folder"] == str(local_folder / "Education")
+
+
+def test_correcting_drive_destination_category_rejects_unknown_category(review_store):
+    _, _, _, document_id = review_store
+
+    with pytest.raises(ValueError):
+        review_service.correct_document(
+            document_id,
+            {"destination_category": "..\\outside"},
+        )
+
+
 def test_corrected_folder_cannot_escape_original_local_folder(review_store):
     _, _, _, document_id = review_store
 

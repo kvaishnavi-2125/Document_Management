@@ -178,7 +178,18 @@ birth_certificate:
   destination_folder: "Identity"
   tags: ["identity", "certificate"]
 income_certificate:
-  keywords: ["income certificate", "annual income", "tehsildar"]
+  keywords: ["income certificate", "annual income", "tehsildar", "उत्पन्न दाखला", "उत्पन्नाचा दाखला", "उत्पन्न प्रमाणपत्र", "उत्पन्नाचे प्रमाणपत्र", "उत्पन्नाचा प्रमाणपत्र", "तहसीलदार", "वार्षिक उत्पन्न", "utpanna dakhala", "utpannacha dakhala", "utpanna pramanpatra", "utpannache pramanpatra"]
+  keyword_weights:
+    "income certificate": 0.35
+    "उत्पन्न दाखला": 0.55
+    "उत्पन्नाचा दाखला": 0.55
+    "उत्पन्न प्रमाणपत्र": 0.55
+    "उत्पन्नाचे प्रमाणपत्र": 0.55
+    "उत्पन्नाचा प्रमाणपत्र": 0.55
+    "utpanna dakhala": 0.55
+    "utpannacha dakhala": 0.55
+    "utpanna pramanpatra": 0.55
+    "utpannache pramanpatra": 0.55
   expected_fields: ["name", "date"]
   filename_template: "Income_Certificate_{name}_{date}"
   destination_folder: "Finance"

@@ -14,6 +14,7 @@ import fitz
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from docvault.agent.core.audit import write_audit
@@ -27,17 +28,27 @@ from docvault.agent.core.protection import (
     schedule_temporary_cleanup,
 )
 from docvault.agent.core.privacy import contains_aadhaar, mask_sensitive_document_payload
+from docvault.agent.cloud.google_drive import (
+    download_drive_document,
+    materialize_drive_document,
+    writeback_drive_document,
+)
 from docvault.agent.pipeline.dry_run import preview_organization
 from docvault.agent.pipeline.executor import SELF_WRITTEN_PATHS, revert_document
 from docvault.agent.pipeline.preprocess import SUPPORTED_EXTENSIONS, extract_source_text
 from docvault.agent.pipeline.processor import process_document, validate_destination_path
 from docvault.agent.pipeline.naming import unique_path
 from docvault.agent.pipeline.printing import PRINTABLE_EXTENSIONS, create_authenticated_print_copy
+from docvault.agent.search.search_service import refresh_fts
 
 from .auth import require_token
 
 router = APIRouter(prefix="/api/documents", tags=["documents"], dependencies=[Depends(require_token)])
 logger = logging.getLogger(__name__)
+
+
+class DocumentTagsPayload(BaseModel):
+    tags: list[str] = Field(max_length=50)
 
 
 def _render_preview(content: bytes, extension: str) -> bytes:
@@ -389,17 +400,17 @@ def document_preview(document_id: int, reveal: bool = False):
                 action="sensitive_document_preview_revealed",
                 metadata={"field": "aadhaar_number"},
             )
-    path = Path(row["current_path"])
-    if not path.is_file():
-        raise HTTPException(404, "Document file missing")
-    if path.stat().st_size > get_settings().max_upload_bytes:
-        raise HTTPException(413, "Document exceeds the configured preview size limit")
     try:
-        preview = (
-            _redacted_sensitive_preview()
-            if has_aadhaar and not reveal
-            else _render_preview(read_file_bytes(path), path.suffix.lower())
-        )
+        with materialize_drive_document(document_id) as path:
+            if path.stat().st_size > get_settings().max_upload_bytes:
+                raise HTTPException(413, "Document exceeds the configured preview size limit")
+            preview = (
+                _redacted_sensitive_preview()
+                if has_aadhaar and not reveal
+                else _render_preview(read_file_bytes(path), path.suffix.lower())
+            )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Document file missing") from exc
     except (fitz.FileDataError, OSError, ValueError) as exc:
         raise HTTPException(400, "Could not render a preview for this document") from exc
     return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
@@ -421,10 +432,13 @@ def download_document(document_id: int):
         row = conn.execute("SELECT current_path,current_filename FROM documents WHERE id=?", (document_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "Document not found")
-    path = Path(row["current_path"])
-    if not path.is_file():
-        raise HTTPException(404, "Document file missing")
-    plaintext_path = create_plaintext_temporary(path)
+    try:
+        with materialize_drive_document(document_id) as path:
+            if path.stat().st_size > get_settings().max_upload_bytes:
+                raise HTTPException(413, "Document exceeds the configured download size limit")
+            plaintext_path = create_plaintext_temporary(path)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Document file missing") from exc
     return FileResponse(
         plaintext_path,
         filename=Path(row["current_filename"]).name,
@@ -442,16 +456,17 @@ def print_document(document_id: int):
         row = conn.execute("SELECT current_path,sha256 FROM documents WHERE id=?", (document_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "Document not found")
-    path = Path(row["current_path"])
-    if not path.is_file():
-        raise HTTPException(404, "Document file missing")
-    if path.suffix.lower() not in PRINTABLE_EXTENSIONS:
-        raise HTTPException(415, "Authenticated printing currently supports PDF and image documents")
-    if sha256_file(path) != row["sha256"]:
-        raise HTTPException(409, "The document changed since it was indexed; reprocess it before printing")
     settings = get_settings()
     print_copy = settings.data_dir / "print_jobs" / f"document_{document_id}_{uuid4().hex}.pdf"
-    plaintext_source = create_plaintext_temporary(path)
+    try:
+        with materialize_drive_document(document_id) as path:
+            if path.suffix.lower() not in PRINTABLE_EXTENSIONS:
+                raise HTTPException(415, "Authenticated printing currently supports PDF and image documents")
+            if sha256_file(path) != row["sha256"]:
+                raise HTTPException(409, "The document changed since it was indexed; reprocess it before printing")
+            plaintext_source = create_plaintext_temporary(path)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Document file missing") from exc
     plaintext_print_copy: Path | None = None
     try:
         create_authenticated_print_copy(plaintext_source, print_copy, document_id, row["sha256"])
@@ -474,6 +489,43 @@ def print_document(document_id: int):
             metadata={"sha256": row["sha256"], "print_copy": str(print_copy)},
         )
     return {"document_id": document_id, "status": "sent_to_printer", "authentication_mark": True}
+
+
+@router.put("/{document_id}/tags")
+def update_document_tags(document_id: int, payload: DocumentTagsPayload):
+    normalized_tags: list[str] = []
+    seen: set[str] = set()
+    for raw_tag in payload.tags:
+        tag = " ".join(raw_tag.split())
+        if not tag or len(tag) > 80 or any(ord(char) < 32 or ord(char) == 127 for char in tag):
+            raise HTTPException(400, "Each tag must be 1-80 characters without control characters")
+        folded = tag.casefold()
+        if folded not in seen:
+            normalized_tags.append(tag)
+            seen.add(folded)
+
+    with get_connection() as conn:
+        if not conn.execute("SELECT 1 FROM documents WHERE id=?", (document_id,)).fetchone():
+            raise HTTPException(404, "Document not found")
+        conn.execute("DELETE FROM document_tags WHERE document_id=?", (document_id,))
+        for tag in normalized_tags:
+            existing = conn.execute(
+                "SELECT id FROM tags WHERE lower(name)=lower(?)",
+                (tag,),
+            ).fetchone()
+            if existing:
+                tag_id = existing["id"]
+            else:
+                tag_id = conn.execute(
+                    "INSERT INTO tags(name) VALUES (?)",
+                    (tag,),
+                ).lastrowid
+            conn.execute(
+                "INSERT INTO document_tags(document_id,tag_id) VALUES (?,?)",
+                (document_id, tag_id),
+            )
+        refresh_fts(conn, document_id)
+    return {"document_id": document_id, "tags": normalized_tags}
 
 
 @router.get("/{document_id}")
@@ -553,13 +605,50 @@ def reprocess_alias(document_id: int):
 
 def _reprocess_document(document_id: int):
     with get_connection() as conn:
-        row = conn.execute("SELECT current_path FROM documents WHERE id=?", (document_id,)).fetchone()
+        row = conn.execute(
+            "SELECT current_path FROM documents WHERE id=?",
+            (document_id,),
+        ).fetchone()
         if not row:
             raise HTTPException(404, "Document not found")
     path = Path(row["current_path"])
-    if not path.exists():
-        raise HTTPException(404, "Document file missing")
-    new_id = process_document(path, sha256_file(path), reprocess_document_id=document_id)
+    downloaded_path: Path | None = None
+    if not path.is_file():
+        try:
+            downloaded_path = download_drive_document(document_id)
+            path = downloaded_path
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Document file missing") from exc
+    try:
+        new_id = process_document(path, sha256_file(path), reprocess_document_id=document_id)
+    finally:
+        if downloaded_path is not None:
+            downloaded_path.unlink(missing_ok=True)
+    with get_connection() as conn:
+        drive_source = conn.execute(
+            """
+            SELECT s.writeback_enabled,d.status,f.drive_file_id
+            FROM drive_files f
+            JOIN drive_sources s ON s.id=f.source_id
+            JOIN documents d ON d.id=f.document_id
+            WHERE d.id=?
+            """,
+            (new_id,),
+        ).fetchone()
+        if drive_source:
+            conn.execute(
+                """
+                UPDATE drive_files SET writeback_status='pending',last_error=NULL
+                WHERE drive_file_id=?
+                """,
+                (drive_source["drive_file_id"],),
+            )
+    if drive_source and drive_source["writeback_enabled"] and drive_source["status"] in {
+        "processed",
+        "approved",
+        "corrected",
+    }:
+        writeback_drive_document(new_id)
     return {"document_id": new_id, "status": "reprocessed"}
 
 
