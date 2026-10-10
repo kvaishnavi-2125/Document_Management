@@ -227,6 +227,8 @@ class _HomeScreenState extends State<HomeScreen> {
       TextEditingController(text: 'http://127.0.0.1:8000');
   final tokenController = TextEditingController(text: 'change-me-local-token');
   final searchController = TextEditingController(text: '');
+  final namingTemplateController = TextEditingController();
+  final keywordsController = TextEditingController();
   final questionController = TextEditingController();
   final driveFolderController = TextEditingController();
   final chatScrollController = ScrollController();
@@ -235,12 +237,22 @@ class _HomeScreenState extends State<HomeScreen> {
   bool loading = false;
   bool testingEmailConnection = false;
   String message = 'Connect to DocVault to begin.';
+  int _feedbackRevision = 0;
   Map<String, dynamic>? status;
   Map<String, dynamic>? dashboardData;
   Map<String, dynamic>? categoryData;
   Map<String, dynamic>? expiryData;
   Map<String, dynamic>? driveData;
   Map<String, dynamic> emailData = const {};
+  List<dynamic> searchResults = [];
+  bool searchApplied = false;
+  List<dynamic> documentSettings = [];
+  String searchTag = '';
+  String searchSize = '';
+  String searchFileType = '';
+  DateTime? searchDateFrom;
+  DateTime? searchDateTo;
+  String selectedNamingDocumentType = '';
   List<dynamic> documents = [];
   List<dynamic> reviewItems = [];
   List<dynamic> activityItems = [];
@@ -252,6 +264,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool assistantBusy = false;
   bool assistantChatOpen = false;
   int selectedIndex = 0;
+  String documentSourceFilter = 'all';
   int? selectedDocumentId;
   Map<String, dynamic>? selectedDocument;
   int? revealedAadhaarDocumentId;
@@ -281,6 +294,8 @@ class _HomeScreenState extends State<HomeScreen> {
     baseUrlController.dispose();
     tokenController.dispose();
     searchController.dispose();
+    namingTemplateController.dispose();
+    keywordsController.dispose();
     questionController.dispose();
     driveFolderController.dispose();
     chatScrollController.dispose();
@@ -327,6 +342,12 @@ class _HomeScreenState extends State<HomeScreen> {
         message =
             'Backend is not connected. Start DocVault from the project root with: python run.py';
       });
+      if (!silent) {
+        _showFeedback(
+          'Could not connect to DocVault. Check that the backend is running.',
+          isError: true,
+        );
+      }
     } finally {
       if (!silent) setState(() => loading = false);
     }
@@ -387,7 +408,8 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> addGoogleDriveFolder() async {
     final value = driveFolderController.text.trim();
     if (value.isEmpty) {
-      setMessage('Paste a Google Drive folder URL or folder ID first.');
+      setMessage('Paste a Google Drive folder URL or folder ID first.',
+          isError: true);
       return;
     }
     final organizeInDrive = await showDialog<bool>(
@@ -760,6 +782,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> testEmail() async {
     if (testingEmailConnection) return;
     setState(() => testingEmailConnection = true);
+    _showProgressFeedback('Testing email server connection…');
     String? failure;
     try {
       await api.postJson('/api/email/test', {});
@@ -768,15 +791,11 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     if (!mounted) return;
     setState(() => testingEmailConnection = false);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(failure == null
-            ? 'SMTP connection test succeeded.'
-            : 'Email connection failed: $failure'),
-        backgroundColor:
-            failure == null ? const Color(0xFF2C8178) : const Color(0xFFB42318),
-        duration: const Duration(seconds: 8),
-      ),
+    _showFeedback(
+      failure == null
+          ? 'SMTP connection test succeeded.'
+          : 'Email connection failed: $failure',
+      isError: failure != null,
     );
   }
 
@@ -786,12 +805,19 @@ class _HomeScreenState extends State<HomeScreen> {
       await refreshAll(silent: true);
       setMessage(
         'Email intake: ${result['attachments']} attachment(s), ${result['failed']} failed.',
+        isWarning: (result['failed'] as num? ?? 0) > 0,
       );
-    });
+    }, progressMessage: 'Checking email for document attachments…');
   }
 
   Future<void> addEmailRule() async {
-    final typeResult = await api.getJson('/api/email/types');
+    late final Map<String, dynamic> typeResult;
+    try {
+      typeResult = await api.getJson('/api/email/types');
+    } catch (error) {
+      setMessage(_errorMessage(error), isError: true);
+      return;
+    }
     final types = (typeResult['document_types'] as List<dynamic>)
         .map((type) => type.toString())
         .toList();
@@ -911,8 +937,11 @@ class _HomeScreenState extends State<HomeScreen> {
       await refreshAll(silent: true);
       setMessage(mode == 'process'
           ? 'Import complete: ${outcome['imported']} processed, ${outcome['failed']} failed.'
-          : 'Saved ${outcome['imported']} file(s) to the inbox. Use Process inbox when ready.');
-    });
+          : 'Saved ${outcome['imported']} file(s) to the inbox. Use Process inbox when ready.',
+          isWarning: (outcome['failed'] as num? ?? 0) > 0);
+    }, progressMessage: mode == 'process'
+        ? 'Importing and processing selected documents…'
+        : 'Saving selected documents to the inbox…');
   }
 
   Future<void> processInbox() async {
@@ -920,8 +949,10 @@ class _HomeScreenState extends State<HomeScreen> {
       final result = await api.processInbox();
       await refreshAll(silent: true);
       setMessage(
-          'Inbox processing complete: ${result['processed']} processed, ${result['failed']} failed.');
-    });
+        'Inbox processing complete: ${result['processed']} processed, ${result['failed']} failed.',
+        isWarning: (result['failed'] as num? ?? 0) > 0,
+      );
+    }, progressMessage: 'Processing inbox documents…');
   }
 
   Future<void> downloadSelected() async {
@@ -938,7 +969,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final bytes = await api.getBytes('/api/documents/$id/download');
       await File(destination).writeAsBytes(bytes, flush: true);
       setMessage('Document copy saved.');
-    });
+    }, progressMessage: 'Saving a copy of the document…');
   }
 
   Future<void> printSelected() async {
@@ -953,43 +984,146 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> scanDocument() async {
     if (!mounted) return;
     final locationController = TextEditingController();
-    final location = await showDialog<String>(
+    var dpi = 300;
+    final scanOptions = await showDialog<Map<String, dynamic>>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Scan a document'),
-        content: TextField(
-          controller: locationController,
-          maxLength: 100,
-          decoration: const InputDecoration(
-            labelText: 'Scanner location (optional)',
-            hintText: 'For example, Main office',
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Scan and file a document'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'DocVault scans using your Windows scanner, reads and classifies the page, measures its physical size, then names and files it automatically. You can correct the result if needed.',
+                ),
+                const SizedBox(height: 18),
+                DropdownButtonFormField<int>(
+                  initialValue: dpi,
+                  decoration: const InputDecoration(labelText: 'Scan quality'),
+                  items: const [
+                    DropdownMenuItem(
+                        value: 200, child: Text('200 DPI · faster')),
+                    DropdownMenuItem(
+                        value: 300, child: Text('300 DPI · recommended')),
+                    DropdownMenuItem(
+                        value: 600, child: Text('600 DPI · finer detail')),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) setDialogState(() => dpi = value);
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: locationController,
+                  maxLength: 100,
+                  decoration: const InputDecoration(
+                    labelText: 'Scanner location (optional)',
+                    hintText: 'For example, Main office',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'For an MFP on your network, use its Scan to Folder destination and add that shared folder in Folders.',
+                  style: TextStyle(color: Colors.grey[700], fontSize: 12),
+                ),
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(context, {
+                'dpi': dpi,
+                'location': locationController.text.trim(),
+              }),
+              icon: const Icon(Icons.document_scanner_outlined),
+              label: Text('Scan at $dpi DPI'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, locationController.text),
-            child: const Text('Scan at 300 DPI'),
-          ),
-        ],
       ),
     );
-    final site = location?.trim();
     locationController.dispose();
-    if (location == null) return;
+    if (scanOptions == null) return;
+    final site = scanOptions['location'] as String;
+    final selectedDpi = scanOptions['dpi'] as int;
     await runTask(() async {
       final result = await api.postJson('/api/scanner/scan', {
-        'dpi': 300,
-        if (site != null && site.isNotEmpty) 'location': site,
+        'dpi': selectedDpi,
+        if (site.isNotEmpty) 'location': site,
       });
+      final documentId = result['document_id'] as int;
       await refreshAll(silent: true);
-      setMessage(
-        'Scanned and classified document ${result['document_id']} at ${result['dpi']} DPI (${result['width_px']}×${result['height_px']} px).',
+      await selectDocument(documentId);
+      if (!mounted) return;
+      final measuredSize =
+          result['measured_size'] as Map<String, dynamic>? ?? {};
+      final width = measuredSize['width_mm'];
+      final height = measuredSize['height_mm'];
+      final sizeText = width is num && height is num
+          ? '${width.toStringAsFixed(1)} × ${height.toStringAsFixed(1)} mm (${measuredSize['class'] ?? 'size unknown'})'
+          : 'Physical size could not be measured';
+      final confidence =
+          ((result['classification_confidence'] as num?)?.toDouble() ?? 0) *
+              100;
+      final processingStatus =
+          result['processing_status']?.toString() ?? 'needs_review';
+      final filename = selectedDocument?['current_filename']?.toString() ??
+          result['filename'];
+      final openDocument = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Scan complete'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(filename?.toString() ?? 'Scanned document',
+                    style: const TextStyle(fontWeight: FontWeight.w800)),
+                const SizedBox(height: 10),
+                Text('Type: ${result['document_type'] ?? 'Needs review'}'),
+                Text('Filing: ${_documentStatusLabel(processingStatus)}'),
+                Text('Classification confidence: ${confidence.round()}%'),
+                Text('Measured page/card: $sizeText'),
+                Text('Scanner: ${result['dpi']} DPI'),
+                const SizedBox(height: 8),
+                const Text(
+                  'The scan is now in your document library. Open it to review or correct the suggested name, type, and tags.',
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Done'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Open document'),
+            ),
+          ],
+        ),
       );
-    });
+      if (openDocument == true && mounted) {
+        setState(() {
+          selectedIndex = processingStatus == 'needs_review' ? 4 : 1;
+        });
+      }
+      setMessage(
+        'Scan saved: ${filename?.toString() ?? 'document'} · ${_documentStatusLabel(processingStatus)}.',
+        isWarning:
+            processingStatus == 'failed' || processingStatus == 'needs_review',
+      );
+    }, progressMessage: 'Scanning and filing your document…');
   }
 
   Future<void> exportMetadata() async {
@@ -1021,7 +1155,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> mergeDocuments() async {
-    if (documents.length < 2 || !mounted) return;
+    final mergeCandidates = _filteredDocuments;
+    if (mergeCandidates.length < 2 || !mounted) return;
     final selected = <int>{if (selectedDocumentId != null) selectedDocumentId!};
     final ids = await showDialog<List<int>>(
       context: context,
@@ -1032,7 +1167,7 @@ class _HomeScreenState extends State<HomeScreen> {
             width: 480,
             height: 420,
             child: ListView(
-              children: documents.map((document) {
+              children: mergeCandidates.map((document) {
                 final item = document as Map<String, dynamic>;
                 final id = item['id'] as int;
                 final filename =
@@ -1833,17 +1968,352 @@ class _HomeScreenState extends State<HomeScreen> {
         },
       );
       setMessage('Document saved to ${metadata['destination_path']}.');
-    });
+    }, showProgressFeedback: false);
+  }
+
+  String _dateQueryValue(DateTime? date) {
+    if (date == null) return '';
+    final month = date.month.toString().padLeft(2, '0');
+    final day = date.day.toString().padLeft(2, '0');
+    return '${date.year}-$month-$day';
   }
 
   Future<void> search() async {
     await runTask(() async {
-      final data =
-          await api.getJson('/api/search', {'q': searchController.text.trim()});
-      setState(() {
-        documents = data['results'] as List<dynamic>? ?? [];
-        message = '${documents.length} search results.';
+      final data = await api.getJson('/api/search', {
+        'q': searchController.text.trim(),
+        if (searchTag.isNotEmpty) 'tag': searchTag,
+        if (searchSize.isNotEmpty) 'size': searchSize,
+        if (searchFileType.isNotEmpty) 'file_type': searchFileType,
+        if (searchDateFrom != null)
+          'date_from': _dateQueryValue(searchDateFrom),
+        if (searchDateTo != null) 'date_to': _dateQueryValue(searchDateTo),
       });
+      var results = data['results'] as List<dynamic>? ?? [];
+      if (documentSourceFilter != 'all') {
+        results = results.where((document) {
+          if (document is! Map<String, dynamic>) return false;
+          final isDrive = _isDriveDocument(document);
+          return documentSourceFilter == 'drive' ? isDrive : !isDrive;
+        }).toList();
+      }
+      setState(() {
+        searchResults = results;
+        searchApplied = true;
+        message = '${searchResults.length} search results.';
+      });
+    });
+  }
+
+  void resetSearch() {
+    searchController.clear();
+    setState(() {
+      searchTag = '';
+      searchSize = '';
+      searchFileType = '';
+      searchDateFrom = null;
+      searchDateTo = null;
+      documentSourceFilter = 'all';
+      searchResults = [];
+      searchApplied = false;
+      selectedDocument = null;
+      selectedDocumentId = null;
+    });
+  }
+
+  Future<void> chooseSearchDate({required bool from}) async {
+    final now = DateTime.now();
+    final selected = await showDatePicker(
+      context: context,
+      initialDate: (from ? searchDateFrom : searchDateTo) ?? now,
+      firstDate: DateTime(2000),
+      lastDate: DateTime(now.year + 20),
+    );
+    if (selected == null) return;
+    setState(() {
+      if (from) {
+        searchDateFrom = selected;
+      } else {
+        searchDateTo = selected;
+      }
+    });
+  }
+
+  Future<void> loadNamingSettings() async {
+    await runTask(() async {
+      final result = await api.getJson('/api/drive/document-settings');
+      final settings =
+          result['document_types'] as List<dynamic>? ?? <dynamic>[];
+      setState(() {
+        documentSettings = settings;
+        if (documentSettings.isNotEmpty &&
+            !documentSettings.any((item) =>
+                (item as Map<String, dynamic>)['document_type'] ==
+                selectedNamingDocumentType)) {
+          selectedNamingDocumentType =
+              (documentSettings.first as Map<String, dynamic>)['document_type']
+                  .toString();
+        }
+        _loadSelectedNamingSettings();
+        selectedIndex = 11;
+      });
+    });
+  }
+
+  void _loadSelectedNamingSettings() {
+    final setting = documentSettings.whereType<Map<String, dynamic>>().where(
+          (item) => item['document_type'] == selectedNamingDocumentType,
+        );
+    if (setting.isEmpty) {
+      namingTemplateController.clear();
+      keywordsController.clear();
+      return;
+    }
+    final value = setting.first;
+    namingTemplateController.text =
+        value['filename_template']?.toString() ?? '';
+    keywordsController.text =
+        (value['custom_keywords'] as List<dynamic>? ?? []).join('\n');
+  }
+
+  Future<void> saveNamingSettings() async {
+    final type = selectedNamingDocumentType;
+    if (type.isEmpty) return;
+    await runTask(() async {
+      final saved = await api.putJson(
+        '/api/drive/document-settings/${Uri.encodeComponent(type)}',
+        {
+          'filename_template': namingTemplateController.text.trim(),
+          'keywords': keywordsController.text
+              .split(RegExp(r'[\n,]'))
+              .map((keyword) => keyword.trim())
+              .where((keyword) => keyword.isNotEmpty)
+              .toList(),
+        },
+      );
+      setState(() {
+        final index = documentSettings.indexWhere(
+            (item) => (item as Map<String, dynamic>)['document_type'] == type);
+        if (index >= 0) documentSettings[index] = saved;
+        _loadSelectedNamingSettings();
+      });
+      setMessage('Naming template and keyword vocabulary saved.');
+    });
+  }
+
+  Future<void> editSelectedTags() async {
+    final id = selectedDocumentId;
+    final document = selectedDocument;
+    if (id == null || document == null) return;
+    final tagsController = TextEditingController(
+      text: (document['tags'] as List<dynamic>? ?? []).join(', '),
+    );
+    final tags = await showDialog<List<String>>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Edit document tags'),
+        content: SizedBox(
+          width: 420,
+          child: TextField(
+            controller: tagsController,
+            minLines: 2,
+            maxLines: 4,
+            decoration: const InputDecoration(
+              labelText: 'Tags',
+              hintText: 'identity, travel, expiry',
+              helperText: 'Separate tags with commas.',
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(
+              context,
+              tagsController.text
+                  .split(',')
+                  .map((tag) => tag.trim())
+                  .where((tag) => tag.isNotEmpty)
+                  .toList(),
+            ),
+            child: const Text('Save tags'),
+          ),
+        ],
+      ),
+    );
+    tagsController.dispose();
+    if (tags == null) return;
+    await runTask(() async {
+      await api.putJson('/api/documents/$id/tags', {'tags': tags});
+      await refreshAll(silent: true);
+      await selectDocument(id);
+      setMessage('Document tags updated.');
+    });
+  }
+
+  Future<void> editSelectedMetadata() async {
+    final id = selectedDocumentId;
+    final document = selectedDocument;
+    if (id == null || document == null) return;
+    late final Map<String, dynamic> typeResult;
+    try {
+      typeResult = await api.getJson('/api/email/types');
+    } catch (error) {
+      setMessage(_errorMessage(error), isError: true);
+      return;
+    }
+    final types = (typeResult['document_types'] as List<dynamic>? ?? [])
+        .map((type) => type.toString())
+        .toList();
+    if (types.isEmpty || !mounted) return;
+    final filenameController = TextEditingController(
+      text: document['current_filename']?.toString() ?? '',
+    );
+    var documentType = document['document_type']?.toString() ?? types.first;
+    if (!types.contains(documentType)) documentType = types.first;
+    final corrected = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Correct filing details'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: filenameController,
+                  decoration: const InputDecoration(
+                    labelText: 'Filename',
+                    helperText: 'Keep the original extension.',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: documentType,
+                  decoration: const InputDecoration(labelText: 'Document type'),
+                  items: types
+                      .map((type) => DropdownMenuItem(
+                            value: type,
+                            child: Text(type),
+                          ))
+                      .toList(),
+                  onChanged: (value) {
+                    if (value != null) {
+                      setDialogState(() => documentType = value);
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, {
+                'filename': filenameController.text.trim(),
+                'document_type': documentType,
+              }),
+              child: const Text('Save correction'),
+            ),
+          ],
+        ),
+      ),
+    );
+    filenameController.dispose();
+    if (corrected == null) return;
+    final oldFilename = document['current_filename']?.toString() ?? '';
+    final oldExtensionIndex = oldFilename.lastIndexOf('.');
+    final extension =
+        oldExtensionIndex > 0 ? oldFilename.substring(oldExtensionIndex) : '';
+    var requestedFilename = corrected['filename']!.trim();
+    if (requestedFilename.isEmpty) {
+      setMessage('Enter a filename before saving the correction.',
+          isError: true);
+      return;
+    }
+    final requestedExtensionIndex = requestedFilename.lastIndexOf('.');
+    final requestedExtension = requestedExtensionIndex > 0
+        ? requestedFilename.substring(requestedExtensionIndex)
+        : '';
+    if (requestedExtension.isEmpty) {
+      requestedFilename = '$requestedFilename$extension';
+    } else if (requestedExtension.toLowerCase() != extension.toLowerCase()) {
+      setMessage('Keep the original file extension: $extension',
+          isError: true);
+      return;
+    }
+    corrected['filename'] = requestedFilename;
+    await runTask(() async {
+      await api.postJson('/api/review/$id/correct', corrected);
+      await refreshAll(silent: true);
+      await selectDocument(id);
+      setMessage('Document renamed and filed using your correction.');
+    });
+  }
+
+  Future<void> emailSelected() async {
+    final id = selectedDocumentId;
+    if (id == null) return;
+    final documentName =
+        selectedDocument?['current_filename']?.toString() ?? 'document';
+    final recipient = TextEditingController();
+    final subject =
+        TextEditingController(text: 'DocVault document: $documentName');
+    final body = TextEditingController();
+    final payload = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Email document'),
+        content: SizedBox(
+          width: 440,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: recipient,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(labelText: 'Recipient email'),
+              ),
+              TextField(
+                controller: subject,
+                decoration: const InputDecoration(labelText: 'Subject'),
+              ),
+              TextField(
+                controller: body,
+                minLines: 2,
+                maxLines: 4,
+                decoration: const InputDecoration(labelText: 'Message'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, {
+              'recipient': recipient.text.trim(),
+              'subject': subject.text.trim(),
+              'body': body.text.trim(),
+            }),
+            child: const Text('Send'),
+          ),
+        ],
+      ),
+    );
+    recipient.dispose();
+    subject.dispose();
+    body.dispose();
+    if (payload == null) return;
+    await runTask(() async {
+      await api.postJson('/api/email/send/$id', payload);
+      setMessage('Document emailed to ${payload['recipient']}.');
     });
   }
 
@@ -1903,20 +2373,103 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  Future<void> runTask(Future<void> Function() task,
-      {bool showLoader = true}) async {
-    if (showLoader) setState(() => loading = true);
+  Future<void> runTask(
+    Future<void> Function() task, {
+    bool showLoader = true,
+    bool showProgressFeedback = true,
+    String progressMessage = 'Working…',
+  }) async {
+    final feedbackRevision = _feedbackRevision;
+    if (showLoader) {
+      setState(() => loading = true);
+      if (showProgressFeedback) _showProgressFeedback(progressMessage);
+    }
     try {
       await task();
+      if (showLoader && _feedbackRevision == feedbackRevision) {
+        setMessage('Completed successfully.');
+      }
     } catch (error) {
-      setMessage(error.toString());
+      setMessage(_errorMessage(error), isError: true);
     } finally {
-      if (showLoader) setState(() => loading = false);
+      if (showLoader && mounted) setState(() => loading = false);
     }
   }
 
-  void setMessage(String value) {
-    setState(() => message = value);
+  String _errorMessage(Object error) =>
+      error.toString().replaceFirst(RegExp(r'^Exception: '), '');
+
+  void setMessage(
+    String value, {
+    bool isError = false,
+    bool isWarning = false,
+  }) {
+    _feedbackRevision++;
+    if (mounted) setState(() => message = value);
+    _showFeedback(value, isError: isError, isWarning: isWarning);
+  }
+
+  void _showProgressFeedback(String value) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(hours: 1),
+          backgroundColor: const Color(0xFF245A54),
+          content: Row(
+            children: [
+              const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(child: Text(value)),
+            ],
+          ),
+        ),
+      );
+  }
+
+  void _showFeedback(
+    String value, {
+    bool isError = false,
+    bool isWarning = false,
+  }) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    final color = isError
+        ? const Color(0xFFB42318)
+        : isWarning
+            ? const Color(0xFFB45309)
+            : const Color(0xFF2C8178);
+    final icon = isError
+        ? Icons.error_outline_rounded
+        : isWarning
+            ? Icons.warning_amber_rounded
+            : Icons.check_circle_outline_rounded;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 6),
+          backgroundColor: color,
+          content: Row(
+            children: [
+              Icon(icon, color: Colors.white),
+              const SizedBox(width: 10),
+              Expanded(child: Text(value)),
+            ],
+          ),
+        ),
+      );
   }
 
   Future<void> showConnectionSettings() async {
@@ -2091,6 +2644,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               settingsPage(),
                               morePage(),
                               remindersPage(),
+                              namingSettingsPage(),
                             ],
                           ),
                         ),
@@ -2163,6 +2717,193 @@ class _HomeScreenState extends State<HomeScreen> {
         10 => 'Reminders',
         _ => 'More',
       };
+
+  String _documentStatusLabel(String status) => switch (status) {
+        'processed' => 'Filed automatically',
+        'approved' => 'Saved with your confirmation',
+        'needs_review' || 'review_recommended' => 'Ready for your review',
+        'processing' => 'Still processing',
+        'failed' => 'Processing failed',
+        _ => status.replaceAll('_', ' '),
+      };
+
+  bool _isDriveDocument(Map<String, dynamic> document) {
+    final originalPath = (document['original_path'] ?? '')
+        .toString()
+        .replaceAll('\\', '/')
+        .toLowerCase();
+    return originalPath.split('/').contains('drive_imports');
+  }
+
+  List<dynamic> get _filteredDocuments {
+    final sourceDocuments = searchApplied ? searchResults : documents;
+    if (documentSourceFilter == 'all') return sourceDocuments;
+    return sourceDocuments.where((document) {
+      if (document is! Map<String, dynamic>) return false;
+      final isDrive = _isDriveDocument(document);
+      return documentSourceFilter == 'drive' ? isDrive : !isDrive;
+    }).toList();
+  }
+
+  Widget _processingStatusCard({
+    required String title,
+    required String detail,
+    required String statusLabel,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+    String? currentFile,
+  }) {
+    return Expanded(
+      child: Material(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(16),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 92),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFFE5E7EB)),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(icon, color: color, size: 21),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(title,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w800, fontSize: 13)),
+                      const SizedBox(height: 3),
+                      Text(detail,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              TextStyle(color: Colors.grey[700], fontSize: 12)),
+                      if (currentFile != null && currentFile.isNotEmpty)
+                        Text(
+                          currentFile,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              TextStyle(color: Colors.grey[500], fontSize: 11),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _miniBadge(
+                  statusLabel,
+                  color.withValues(alpha: 0.1),
+                  color,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _processingOverview() {
+    final localProcessing = documents.where((document) {
+      return document is Map<String, dynamic> &&
+          document['status'] == 'processing' &&
+          !_isDriveDocument(document);
+    }).toList();
+    final activeDriveSources = driveSources
+        .whereType<Map<String, dynamic>>()
+        .where((source) =>
+            source['sync_status'] == 'queued' ||
+            source['sync_status'] == 'running')
+        .toList();
+    final processingCount = localProcessing.length;
+    final driveProcessed = activeDriveSources.fold<int>(
+      0,
+      (total, source) =>
+          total + ((source['sync_processed'] as num?)?.toInt() ?? 0),
+    );
+    final driveTotal = activeDriveSources.fold<int>(
+      0,
+      (total, source) => total + ((source['sync_total'] as num?)?.toInt() ?? 0),
+    );
+    final driveCurrentFile = activeDriveSources.length == 1
+        ? activeDriveSources.first['sync_current_file']?.toString()
+        : null;
+    final connectedDriveFolders = driveSources.length;
+    final driveDetail = status == null
+        ? 'Connect to DocVault to see Drive sync'
+        : activeDriveSources.isNotEmpty
+            ? activeDriveSources
+                    .any((source) => source['sync_status'] == 'running')
+                ? driveTotal > 0
+                    ? 'Processing $driveProcessed of $driveTotal files'
+                    : 'Scanning approved Drive folders'
+                : 'Drive sync is queued'
+            : connectedDriveFolders > 0
+                ? '$connectedDriveFolders approved ${connectedDriveFolders == 1 ? 'folder' : 'folders'} · idle'
+                : 'No approved Drive folders';
+    final driveStatus = status == null
+        ? 'Offline'
+        : activeDriveSources.isNotEmpty
+            ? 'Syncing'
+            : connectedDriveFolders > 0
+                ? 'Ready'
+                : 'Not set up';
+    final localCurrentFile = processingCount == 1
+        ? (localProcessing.first as Map<String, dynamic>)['current_filename']
+            ?.toString()
+        : null;
+
+    return Row(
+      children: [
+        _processingStatusCard(
+          title: 'On this device',
+          detail: status == null
+              ? 'Connect to DocVault to see local processing'
+              : processingCount > 0
+                  ? '$processingCount ${processingCount == 1 ? 'document' : 'documents'} processing locally'
+                  : 'No local documents processing',
+          statusLabel: status == null
+              ? 'Offline'
+              : processingCount > 0
+                  ? 'Processing'
+                  : 'Ready',
+          icon: Icons.computer_outlined,
+          color: const Color(0xFF2C8178),
+          currentFile: localCurrentFile,
+          onTap: () => setState(() {
+            documentSourceFilter = 'local';
+            selectedIndex = 1;
+          }),
+        ),
+        const SizedBox(width: 12),
+        _processingStatusCard(
+          title: 'Google Drive',
+          detail: driveDetail,
+          statusLabel: driveStatus,
+          icon: Icons.cloud_outlined,
+          color: const Color(0xFF2563EB),
+          currentFile: driveCurrentFile,
+          onTap: () => setState(() => selectedIndex = 3),
+        ),
+      ],
+    );
+  }
 
   Widget dashboardPage() {
     final data = dashboardData ?? {};
@@ -2269,6 +3010,8 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         const SizedBox(height: 12),
+        _processingOverview(),
+        const SizedBox(height: 12),
         Expanded(
           child: _simplePanel(
             title: 'Recent documents',
@@ -2346,6 +3089,12 @@ class _HomeScreenState extends State<HomeScreen> {
         Icons.settings_outlined,
         8
       ),
+      (
+        'Naming & vocabulary',
+        'Customize automatic filenames and recognition keywords',
+        Icons.drive_file_rename_outline_rounded,
+        11
+      ),
     ];
     return Align(
       alignment: Alignment.topLeft,
@@ -2386,13 +3135,153 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget namingSettingsPage() {
+    final types = documentSettings
+        .whereType<Map<String, dynamic>>()
+        .map((item) => item['document_type'].toString())
+        .toList();
+    final selectedTypeExists = types.contains(selectedNamingDocumentType);
+    return Align(
+      alignment: Alignment.topLeft,
+      child: SizedBox(
+        width: 760,
+        child: _simplePanel(
+          title: 'Automatic naming & vocabulary',
+          child: types.isEmpty
+              ? Center(
+                  child: FilledButton.icon(
+                    onPressed: loading ? null : loadNamingSettings,
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('Load document types'),
+                  ),
+                )
+              : ListView(
+                  children: [
+                    const Text(
+                      'Templates use fields extracted from each document. Missing values fall back to the safe automatic filename. Separate custom recognition keywords with commas or new lines.',
+                      style: TextStyle(color: Color(0xFF64748B), height: 1.4),
+                    ),
+                    const SizedBox(height: 18),
+                    DropdownButtonFormField<String>(
+                      initialValue: selectedTypeExists
+                          ? selectedNamingDocumentType
+                          : null,
+                      decoration:
+                          const InputDecoration(labelText: 'Document type'),
+                      items: types
+                          .map((type) => DropdownMenuItem(
+                                value: type,
+                                child: Text(type),
+                              ))
+                          .toList(),
+                      onChanged: (value) {
+                        if (value == null) return;
+                        setState(() {
+                          selectedNamingDocumentType = value;
+                          _loadSelectedNamingSettings();
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: namingTemplateController,
+                      decoration: const InputDecoration(
+                        labelText: 'Filename template',
+                        hintText:
+                            'PAN_{number} or MarkSheet_{name}_{exam}_{year}',
+                        helperText:
+                            'Available fields depend on the selected document type.',
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: keywordsController,
+                      minLines: 4,
+                      maxLines: 8,
+                      decoration: const InputDecoration(
+                        labelText: 'Extra recognition keywords',
+                        hintText: 'permanent account number\nincome tax',
+                        alignLabelWithHint: true,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton.icon(
+                        onPressed: loading ? null : saveNamingSettings,
+                        icon: const Icon(Icons.save_outlined),
+                        label: const Text('Save for future documents'),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> showMfpSetup() async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Connect a multifunction printer'),
+        content: const SizedBox(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'DocVault runs on this Windows computer. It cannot install itself inside printer firmware, but it can automatically process scans sent from a network MFP.',
+              ),
+              SizedBox(height: 14),
+              Text('1. In the MFP settings, configure Scan to Folder (SMB).'),
+              SizedBox(height: 6),
+              Text(
+                '2. Point it to a shared folder on this computer that the MFP can write to.',
+              ),
+              SizedBox(height: 6),
+              Text(
+                '3. Add that same folder below. New scans are read, classified using their content and measured size, then named and filed automatically.',
+              ),
+              SizedBox(height: 6),
+              Text(
+                'MFP network and SMB setup varies by manufacturer. The scanner must write to a folder accessible to this computer.',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+          FilledButton.icon(
+            onPressed: () {
+              Navigator.pop(context);
+              pickFolder();
+            },
+            icon: const Icon(Icons.folder_open_outlined),
+            label: const Text('Choose scan folder'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _toolCard(String title, String description, IconData icon, int page) {
     return Material(
       color: Colors.white,
       borderRadius: BorderRadius.circular(18),
       child: InkWell(
         borderRadius: BorderRadius.circular(18),
-        onTap: () => setState(() => selectedIndex = page),
+        onTap: () {
+          if (page == 11) {
+            loadNamingSettings();
+          } else {
+            setState(() => selectedIndex = page);
+          }
+        },
         child: Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
@@ -2439,29 +3328,34 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget documentsPage() {
+    final visibleDocuments = _filteredDocuments;
+    final availableTags = (categoryData?['tags'] as List<dynamic>? ?? [])
+        .whereType<Map<String, dynamic>>()
+        .map((tag) => tag['name'].toString())
+        .toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             FilledButton.icon(
               onPressed: loading ? null : uploadDocument,
               icon: const Icon(Icons.upload_file_rounded),
               label: const Text('Upload document'),
             ),
-            const SizedBox(width: 10),
             OutlinedButton.icon(
               onPressed: loading ? null : importMultipleDocuments,
               icon: const Icon(Icons.library_add_outlined),
               label: const Text('Import files'),
             ),
-            const SizedBox(width: 10),
             OutlinedButton.icon(
               onPressed: loading ? null : processInbox,
               icon: const Icon(Icons.play_arrow_rounded),
               label: const Text('Process new files'),
             ),
-            const Spacer(),
             SizedBox(
               width: 270,
               child: TextField(
@@ -2479,19 +3373,135 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ),
+            FilledButton.icon(
+              onPressed: loading ? null : search,
+              icon: const Icon(Icons.search_rounded, size: 18),
+              label: const Text('Search'),
+            ),
+            IconButton(
+              tooltip: 'Clear search and filters',
+              onPressed: loading ? null : resetSearch,
+              icon: const Icon(Icons.filter_alt_off_outlined),
+            ),
           ],
         ),
         const SizedBox(height: 14),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Text('${documents.length} documents',
-              style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+        Row(
+          children: [
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'all', label: Text('All')),
+                ButtonSegment(
+                    value: 'local',
+                    label: Text('On this device'),
+                    icon: Icon(Icons.computer_outlined)),
+                ButtonSegment(
+                    value: 'drive',
+                    label: Text('Google Drive'),
+                    icon: Icon(Icons.cloud_outlined)),
+              ],
+              selected: {documentSourceFilter},
+              showSelectedIcon: false,
+              onSelectionChanged: (selection) {
+                setState(() => documentSourceFilter = selection.first);
+              },
+            ),
+            const Spacer(),
+            Text('${visibleDocuments.length} documents',
+                style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SizedBox(
+              width: 180,
+              child: DropdownButtonFormField<String>(
+                initialValue: searchTag,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Tag',
+                  isDense: true,
+                ),
+                items: [
+                  const DropdownMenuItem(value: '', child: Text('Any tag')),
+                  ...availableTags.map((tag) => DropdownMenuItem(
+                        value: tag,
+                        child: Text(tag,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                      )),
+                ],
+                onChanged: (value) => setState(() => searchTag = value ?? ''),
+              ),
+            ),
+            SizedBox(
+              width: 165,
+              child: DropdownButtonFormField<String>(
+                initialValue: searchSize,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Physical size',
+                  isDense: true,
+                ),
+                items: const [
+                  DropdownMenuItem(value: '', child: Text('Any size')),
+                  DropdownMenuItem(value: 'ID-1', child: Text('ID-1 card')),
+                  DropdownMenuItem(value: 'A4', child: Text('A4')),
+                  DropdownMenuItem(value: 'A5', child: Text('A5')),
+                  DropdownMenuItem(value: 'UNKNOWN', child: Text('Unknown')),
+                ],
+                onChanged: (value) => setState(() => searchSize = value ?? ''),
+              ),
+            ),
+            SizedBox(
+              width: 150,
+              child: DropdownButtonFormField<String>(
+                initialValue: searchFileType,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'File type',
+                  isDense: true,
+                ),
+                items: const [
+                  DropdownMenuItem(value: '', child: Text('Any type')),
+                  DropdownMenuItem(value: 'pdf', child: Text('PDF')),
+                  DropdownMenuItem(value: 'jpg', child: Text('JPG')),
+                  DropdownMenuItem(value: 'jpeg', child: Text('JPEG')),
+                  DropdownMenuItem(value: 'png', child: Text('PNG')),
+                  DropdownMenuItem(value: 'tif', child: Text('TIF')),
+                  DropdownMenuItem(value: 'tiff', child: Text('TIFF')),
+                  DropdownMenuItem(value: 'docx', child: Text('DOCX')),
+                  DropdownMenuItem(value: 'html', child: Text('HTML')),
+                  DropdownMenuItem(value: 'txt', child: Text('TXT')),
+                ],
+                onChanged: (value) =>
+                    setState(() => searchFileType = value ?? ''),
+              ),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => chooseSearchDate(from: true),
+              icon: const Icon(Icons.calendar_today_outlined, size: 16),
+              label: Text(searchDateFrom == null
+                  ? 'From date'
+                  : _dateQueryValue(searchDateFrom)),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => chooseSearchDate(from: false),
+              icon: const Icon(Icons.event_outlined, size: 16),
+              label: Text(searchDateTo == null
+                  ? 'To date'
+                  : _dateQueryValue(searchDateTo)),
+            ),
+          ],
         ),
         const SizedBox(height: 8),
         Expanded(
           child: Row(
             children: [
-              Expanded(flex: 3, child: documentTable(documents)),
+              Expanded(flex: 3, child: documentTable(visibleDocuments)),
               const SizedBox(width: 16),
               Expanded(flex: 2, child: detailPanel()),
             ],
@@ -2535,6 +3545,12 @@ class _HomeScreenState extends State<HomeScreen> {
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12)),
                 ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: showMfpSetup,
+                icon: const Icon(Icons.print_outlined),
+                label: const Text('Connect MFP'),
               ),
             ],
           ),
@@ -3032,34 +4048,166 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget searchPage() {
+    final tags = (categoryData?['tags'] as List<dynamic>? ?? [])
+        .whereType<Map<String, dynamic>>()
+        .map((tag) => tag['name'].toString())
+        .toList();
+    final dateFromLabel =
+        searchDateFrom == null ? 'From date' : _dateQueryValue(searchDateFrom);
+    final dateToLabel =
+        searchDateTo == null ? 'To date' : _dateQueryValue(searchDateTo);
     return Column(
       children: [
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.82),
+            color: Colors.white,
             borderRadius: BorderRadius.circular(18),
             border: Border.all(color: const Color(0xFFE5E7EB)),
           ),
-          child: Row(
+          child: Column(
             children: [
-              Expanded(
-                  child: textField(searchController,
-                      'Search passport, Riya Sharma, 2025 marksheet...')),
-              const SizedBox(width: 10),
-              FilledButton.icon(
-                  onPressed: loading ? null : search,
-                  icon: const Icon(Icons.search),
-                  label: const Text('Search')),
-              const SizedBox(width: 10),
-              OutlinedButton(
-                  onPressed: loading ? null : refreshAll,
-                  child: const Text('Reset')),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: searchController,
+                      onSubmitted: (_) => search(),
+                      decoration: const InputDecoration(
+                        hintText: 'Search names, document text, or details',
+                        prefixIcon: Icon(Icons.search_rounded),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  FilledButton.icon(
+                    onPressed: loading ? null : search,
+                    icon: const Icon(Icons.search),
+                    label: const Text('Search'),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    onPressed: loading ? null : resetSearch,
+                    child: const Text('Reset'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 180,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: searchTag,
+                      decoration: const InputDecoration(
+                        labelText: 'Tag',
+                        isDense: true,
+                      ),
+                      items: [
+                        const DropdownMenuItem(
+                            value: '', child: Text('Any tag')),
+                        ...tags.map((tag) => DropdownMenuItem(
+                              value: tag,
+                              child: Text(tag,
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                            )),
+                      ],
+                      onChanged: (value) =>
+                          setState(() => searchTag = value ?? ''),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 140,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: searchSize,
+                      decoration: const InputDecoration(
+                        labelText: 'Physical size',
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(value: '', child: Text('Any size')),
+                        DropdownMenuItem(
+                            value: 'ID-1', child: Text('ID-1 card')),
+                        DropdownMenuItem(value: 'A4', child: Text('A4')),
+                        DropdownMenuItem(value: 'A5', child: Text('A5')),
+                        DropdownMenuItem(
+                            value: 'UNKNOWN', child: Text('Unknown')),
+                      ],
+                      onChanged: (value) =>
+                          setState(() => searchSize = value ?? ''),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 140,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: searchFileType,
+                      decoration: const InputDecoration(
+                        labelText: 'File type',
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(value: '', child: Text('Any type')),
+                        DropdownMenuItem(value: 'pdf', child: Text('PDF')),
+                        DropdownMenuItem(value: 'jpg', child: Text('JPG')),
+                        DropdownMenuItem(value: 'png', child: Text('PNG')),
+                        DropdownMenuItem(value: 'docx', child: Text('DOCX')),
+                        DropdownMenuItem(value: 'txt', child: Text('TXT')),
+                      ],
+                      onChanged: (value) =>
+                          setState(() => searchFileType = value ?? ''),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => chooseSearchDate(from: true),
+                    icon: const Icon(Icons.calendar_today_outlined, size: 16),
+                    label: Text(dateFromLabel),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => chooseSearchDate(from: false),
+                    icon: const Icon(Icons.event_outlined, size: 16),
+                    label: Text(dateToLabel),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'all', label: Text('All sources')),
+                    ButtonSegment(
+                        value: 'local', label: Text('On this device')),
+                    ButtonSegment(value: 'drive', label: Text('Google Drive')),
+                  ],
+                  selected: {documentSourceFilter},
+                  showSelectedIcon: false,
+                  onSelectionChanged: (value) =>
+                      setState(() => documentSourceFilter = value.first),
+                ),
+              ),
             ],
           ),
         ),
-        const SizedBox(height: 16),
-        Expanded(child: documentTable(documents)),
+        const SizedBox(height: 12),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Text('${searchResults.length} results',
+              style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: Row(
+            children: [
+              Expanded(flex: 3, child: documentTable(searchResults)),
+              const SizedBox(width: 16),
+              Expanded(flex: 2, child: detailPanel()),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -3622,6 +4770,9 @@ class _HomeScreenState extends State<HomeScreen> {
               'Document';
           final documentType = row['document_type']?.toString() ?? 'other';
           final statusText = row['status']?.toString() ?? '-';
+          final isDriveDocument = _isDriveDocument(row);
+          final sourceLabel =
+              isDriveDocument ? 'Google Drive' : 'On this device';
           final displayStatus =
               statusText == 'approved' ? 'confirmed by you' : statusText;
           final confidence =
@@ -3659,11 +4810,29 @@ class _HomeScreenState extends State<HomeScreen> {
                               style: const TextStyle(
                                   fontWeight: FontWeight.w700,
                                   color: Color(0xFF111827))),
-                          const SizedBox(height: 4),
-                          Text(
-                            '$documentType · $displayStatus · classifier confidence $confidence',
-                            style: TextStyle(
-                                color: Colors.grey[600], fontSize: 12),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              _miniBadge(
+                                sourceLabel,
+                                isDriveDocument
+                                    ? const Color(0xFFEFF6FF)
+                                    : const Color(0xFFE5F3F0),
+                                isDriveDocument
+                                    ? const Color(0xFF2563EB)
+                                    : const Color(0xFF2C8178),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  '$documentType · $displayStatus · confidence $confidence',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      color: Colors.grey[600], fontSize: 12),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -3710,6 +4879,7 @@ class _HomeScreenState extends State<HomeScreen> {
         border: Border.all(color: const Color(0xFFE5E7EB)),
       ),
       child: SingleChildScrollView(
+        padding: const EdgeInsets.only(bottom: 96),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -3743,11 +4913,43 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ],
             ),
+            if ((doc['size_class'] ?? '').toString().isNotEmpty ||
+                doc['size_width_mm'] is num) ...[
+              const SizedBox(height: 6),
+              Text(
+                'Measured size: ${doc['size_width_mm'] is num && doc['size_height_mm'] is num ? '${(doc['size_width_mm'] as num).toStringAsFixed(1)} × ${(doc['size_height_mm'] as num).toStringAsFixed(1)} mm' : 'unknown'} · ${doc['size_class'] ?? 'unclassified'}',
+                style: TextStyle(color: Colors.grey[700], fontSize: 12),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text('Tags',
+                      style: TextStyle(fontWeight: FontWeight.w800)),
+                ),
+                TextButton.icon(
+                  onPressed: editSelectedTags,
+                  icon: const Icon(Icons.sell_outlined, size: 17),
+                  label: const Text('Edit tags'),
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 2,
+              children: (doc['tags'] as List<dynamic>? ?? [])
+                  .map((tag) => Chip(
+                        visualDensity: VisualDensity.compact,
+                        label: Text(tag.toString()),
+                      ))
+                  .toList(),
+            ),
             const SizedBox(height: 18),
             _sectionTitle('Document Preview'),
             const SizedBox(height: 10),
             Container(
-              height: 280,
+              height: 240,
               width: double.infinity,
               alignment: Alignment.center,
               decoration: BoxDecoration(
@@ -3840,60 +5042,82 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
             ],
             const SizedBox(height: 18),
-            Row(
+            _sectionTitle('Review'),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
               children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: reprocessSelected,
-                    icon: const Icon(Icons.refresh_rounded),
-                    label: const Text('Reprocess'),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12)),
-                    ),
-                  ),
+                OutlinedButton.icon(
+                  onPressed: editSelectedMetadata,
+                  icon: const Icon(Icons.drive_file_rename_outline_rounded),
+                  label: const Text('Edit filing'),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: approveSelected,
-                    icon: const Icon(Icons.check_circle_rounded),
-                    label: const Text('Approve'),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFF10B981),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12)),
-                    ),
-                  ),
+                OutlinedButton.icon(
+                  onPressed: reprocessSelected,
+                  icon: const Icon(Icons.refresh_rounded),
+                  label: const Text('Reprocess'),
                 ),
               ],
             ),
             const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: approveSelected,
+                icon: const Icon(Icons.check_circle_rounded),
+                label: const Text('Approve document'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF10B981),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            ExpansionTile(
+              tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+              childrenPadding: const EdgeInsets.only(bottom: 8),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+              collapsedShape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+              backgroundColor: const Color(0xFFF8FAFC),
+              collapsedBackgroundColor: const Color(0xFFF8FAFC),
+              title: const Text('More actions'),
+              subtitle: const Text('Email, save, export, print or merge'),
+              leading: const Icon(Icons.more_horiz_rounded),
               children: [
-                OutlinedButton.icon(
-                  onPressed: downloadSelected,
-                  icon: const Icon(Icons.download_outlined),
-                  label: const Text('Save a copy'),
+                ListTile(
+                  leading: const Icon(Icons.email_outlined),
+                  title: Text(emailData['configured'] == true
+                      ? 'Email document'
+                      : 'Set up email'),
+                  onTap: emailData['configured'] == true
+                      ? emailSelected
+                      : configureEmail,
                 ),
-                OutlinedButton.icon(
-                  onPressed: exportSelectedArchive,
-                  icon: const Icon(Icons.archive_outlined),
-                  label: const Text('Export ZIP'),
+                ListTile(
+                  leading: const Icon(Icons.download_outlined),
+                  title: const Text('Save a copy'),
+                  onTap: downloadSelected,
                 ),
-                OutlinedButton.icon(
-                  onPressed: printSelected,
-                  icon: const Icon(Icons.print_outlined),
-                  label: const Text('Print'),
+                ListTile(
+                  leading: const Icon(Icons.archive_outlined),
+                  title: const Text('Export ZIP'),
+                  onTap: exportSelectedArchive,
                 ),
-                OutlinedButton.icon(
-                  onPressed: mergeDocuments,
-                  icon: const Icon(Icons.picture_as_pdf_outlined),
-                  label: const Text('Merge to PDF'),
+                ListTile(
+                  leading: const Icon(Icons.print_outlined),
+                  title: const Text('Print with authentication mark'),
+                  onTap: printSelected,
+                ),
+                ListTile(
+                  leading: const Icon(Icons.picture_as_pdf_outlined),
+                  title: const Text('Merge to PDF'),
+                  onTap: mergeDocuments,
                 ),
               ],
             ),

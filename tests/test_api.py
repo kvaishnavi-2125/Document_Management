@@ -182,6 +182,12 @@ def test_document_tags_are_editable_and_searchable_many_to_many(tmp_path):
         )
         assert response.status_code == 200
         assert response.json()["tags"] == ["Education", "certificate"]
+        details = client.get(
+            f"/api/documents/{document_id}",
+            headers=headers,
+        )
+        assert details.status_code == 200
+        assert details.json()["tags"] == ["certificate", "Education"]
         search = client.get("/api/search", headers=headers, params={"tag": "Education"})
         assert any(item["id"] == document_id for item in search.json()["results"])
     finally:

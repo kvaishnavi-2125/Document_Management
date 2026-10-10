@@ -541,6 +541,17 @@ def document(document_id: int):
             (document_id,),
         ).fetchall()
         payload["ocr_preview"] = ocr_rows[0]["text"][:1000] if ocr_rows else ""
+        payload["tags"] = [
+            tag["name"]
+            for tag in conn.execute(
+                """
+                SELECT t.name FROM tags t
+                JOIN document_tags dt ON dt.tag_id=t.id
+                WHERE dt.document_id=? ORDER BY t.name COLLATE NOCASE
+                """,
+                (document_id,),
+            )
+        ]
         payload["contains_aadhaar"] = bool(
             any(
                 field["field_name"] == "aadhaar_number"
