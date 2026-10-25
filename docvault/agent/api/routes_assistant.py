@@ -26,13 +26,14 @@ router = APIRouter(
 class ChatQuestion(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     history: list[ChatMessagePayload] = Field(default_factory=list, max_length=8)
+    include_local: bool = False
 
 
 def _document_label(row) -> str:
     return f"{row['current_filename']} ({row['document_type'] or 'unclassified'})"
 
 
-def _expiry_answer(question: str) -> dict[str, object]:
+def _expiry_answer(question: str, include_local: bool = False) -> dict[str, object]:
     today = date.today()
     normalized = question.casefold()
     is_expired = "expired" in normalized or "already expire" in normalized
@@ -41,16 +42,15 @@ def _expiry_answer(question: str) -> dict[str, object]:
     start = date.min.isoformat() if is_expired else today.isoformat()
     end = (today if is_expired else today + timedelta(days=window_days)).isoformat()
 
+    scope_filter = "" if include_local else "AND EXISTS (SELECT 1 FROM drive_files df WHERE df.document_id=documents.id)"
+
     with get_connection() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT current_filename, document_type, expiry_date
             FROM documents
-            WHERE EXISTS (
-                SELECT 1 FROM drive_files df
-                WHERE df.document_id=documents.id
-            )
-              AND expiry_date IS NOT NULL
+            WHERE expiry_date IS NOT NULL
+              {scope_filter}
               AND date(expiry_date) BETWEEN date(?) AND date(?)
             ORDER BY date(expiry_date), current_filename
             LIMIT 21
@@ -58,14 +58,11 @@ def _expiry_answer(question: str) -> dict[str, object]:
             (start, end),
         ).fetchall()
         indexed_expiry_count = conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS count
             FROM documents
             WHERE expiry_date IS NOT NULL
-              AND EXISTS (
-                  SELECT 1 FROM drive_files df
-                  WHERE df.document_id=documents.id
-              )
+              {scope_filter}
             """
         ).fetchone()["count"]
 
@@ -88,7 +85,7 @@ def _expiry_answer(question: str) -> dict[str, object]:
     return {"answer": answer, "documents": [dict(row) for row in docs], "intent": "expiry"}
 
 
-def _inventory_answer(question: str) -> dict[str, object]:
+def _inventory_answer(question: str, include_local: bool = False) -> dict[str, object]:
     normalized = question.casefold()
     tokens = [
         token
@@ -110,7 +107,7 @@ def _inventory_answer(question: str) -> dict[str, object]:
     for token in tokens:
         escaped = token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         token_params.extend((f"%{escaped}%", f"%{escaped}%"))
-    where = (
+    where = "WHERE 1=1" if include_local else (
         "WHERE EXISTS ("
         "SELECT 1 FROM drive_files df WHERE df.document_id=documents.id"
         ")"
@@ -157,6 +154,86 @@ def _inventory_answer(question: str) -> dict[str, object]:
         if total > 20:
             answer += "\nShowing the first 20 matches."
     return {"answer": answer, "documents": [dict(row) for row in rows[:20]], "intent": "inventory"}
+
+
+def _review_answer() -> dict[str, object]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, current_filename, document_type, classification_confidence, status
+            FROM documents
+            WHERE status IN ('needs_review', 'review_recommended')
+            ORDER BY id DESC LIMIT 10
+            """
+        ).fetchall()
+    if not rows:
+        return {
+            "answer": "All documents are reviewed and filed! There are no documents needing your review right now.",
+            "documents": [],
+            "intent": "review",
+        }
+    lines = [f"You have {len(rows)} document(s) waiting for your review:"]
+    for row in rows:
+        conf = f"{int((row['classification_confidence'] or 0) * 100)}%"
+        doc_type = (row['document_type'] or 'other').replace('_', ' ').title()
+        lines.append(f"• {row['current_filename']} — suggested as {doc_type} ({conf} confidence)")
+    lines.append("\nYou can approve or correct them in the Needs Review tab.")
+    return {
+        "answer": "\n".join(lines),
+        "documents": [dict(r) for r in rows],
+        "intent": "review",
+    }
+
+
+def _field_answer(question: str, include_local: bool = False) -> dict[str, object] | None:
+    normalized = question.casefold()
+    target_field = None
+    if "pan" in normalized and any(k in normalized for k in ("number", "card", "what is", "my pan")):
+        target_field = "pan_number"
+    elif "aadhaar" in normalized and any(k in normalized for k in ("number", "card", "what is", "my aadhaar")):
+        target_field = "aadhaar_number"
+    elif "passport" in normalized and any(k in normalized for k in ("number", "my passport")):
+        target_field = "passport_number"
+    elif "roll" in normalized and any(k in normalized for k in ("number", "my roll")):
+        target_field = "roll_number"
+    elif "policy" in normalized and any(k in normalized for k in ("number", "my policy")):
+        target_field = "policy_number"
+    elif "consumer" in normalized and any(k in normalized for k in ("number", "no", "consumer")):
+        target_field = "consumer_number"
+
+    if not target_field:
+        return None
+
+    scope_filter = "" if include_local else "AND EXISTS (SELECT 1 FROM drive_files df WHERE df.document_id=d.id)"
+    with get_connection() as conn:
+        row = conn.execute(
+            f"""
+            SELECT f.field_name, f.field_value, d.current_filename, d.document_type
+            FROM fields f
+            JOIN documents d ON f.document_id = d.id
+            WHERE f.field_name = ? AND f.field_value IS NOT NULL AND f.field_value != ''
+            {scope_filter}
+            ORDER BY d.id DESC LIMIT 1
+            """,
+            (target_field,),
+        ).fetchone()
+
+    if not row:
+        return None
+
+    val = row["field_value"]
+    label = target_field.replace('_', ' ').title()
+    if target_field == "aadhaar_number":
+        digits = re.sub(r"\D", "", val)
+        if len(digits) >= 4:
+            val = f"XXXX XXXX {digits[-4:]}"
+    doc_label = _document_label(row)
+    answer = f"Your {label} is {val} (found in {doc_label})."
+    return {
+        "answer": answer,
+        "documents": [dict(row)],
+        "intent": "field_lookup",
+    }
 
 
 def _is_inventory_question(question: str) -> bool:
@@ -213,6 +290,7 @@ def _is_inventory_followup(
 def _natural_language_answer(
     question: str,
     history: list[ChatMessagePayload],
+    include_local: bool = False,
 ) -> dict[str, object]:
     settings = get_settings()
     previous_questions = [
@@ -239,7 +317,7 @@ def _natural_language_answer(
     sources: list[dict[str, object]] = []
     if terms:
         query = " OR ".join(f'"{term}"' for term in terms)
-        results = search_documents(query, drive_only=True)["results"][:5]
+        results = search_documents(query, drive_only=not include_local)["results"][:5]
         sources = [
             {
                 "document_id": item["id"],
@@ -252,7 +330,7 @@ def _natural_language_answer(
 
     if settings.local_assistant_enabled and settings.local_generation_enabled:
         answer = _generate_local_answer(question, sources, history)
-        mode = "local_ollama_drive_rag"
+        mode = "local_ollama_rag" if include_local else "local_ollama_drive_rag"
     elif sources:
         source_lines = []
         for source in sources:
@@ -264,19 +342,21 @@ def _natural_language_answer(
                 line += f"\n  “{source['excerpt']}”"
             source_lines.append(line)
         summary = "document" if len(sources) == 1 else "documents"
+        vault_label = "in your DocVault" if include_local else "in your connected Drive"
         answer = (
-            f"I found {len(sources)} relevant {summary} in your connected Drive. "
-            "Here’s what I can tell from the files indexed on this computer:\n"
+            f"I found {len(sources)} relevant {summary} {vault_label}. "
+            "Here's what I can tell from the files indexed on this computer:\n"
             + "\n".join(source_lines)
         )
-        mode = "local_drive_retrieval"
+        mode = "local_vault_retrieval" if include_local else "local_drive_retrieval"
     else:
+        vault_label = "in your local documents or connected Drive" if include_local else "in the Drive files"
         answer = (
-            "I couldn't find a matching document or answer in the Drive files "
+            f"I couldn't find a matching document or answer {vault_label} "
             "indexed on this computer. Try asking with a document name, type, or "
             "a few words that appear in its text."
         )
-        mode = "local_drive_retrieval"
+        mode = "local_vault_retrieval" if include_local else "local_drive_retrieval"
     return {
         "answer": answer,
         "documents": sources,
@@ -291,16 +371,34 @@ def chat(payload: ChatQuestion):
     if not question:
         raise HTTPException(422, "Enter a question for DocVault.")
     normalized = question.casefold()
+    include_local = payload.include_local
+
     if normalized in {"hi", "hello", "hey", "good morning", "good afternoon", "good evening"}:
+        if include_local:
+            return {
+                "answer": "Hi! I'm your local DocVault assistant. Ask me anything about your documents, key numbers (PAN, Aadhaar), upcoming expiry dates, or files needing review.",
+                "documents": [],
+                "intent": "greeting",
+            }
         return {
             "answer": "Hi! I can help with questions about your Drive documents, their contents, and expiry dates. What would you like to know?",
             "documents": [],
             "intent": "greeting",
         }
+
+    # Review query check
+    if ("review" in normalized and any(k in normalized for k in ("need", "pending", "wait", "to review", "queue", "attention"))) or "needs review" in normalized or "needing review" in normalized:
+        return _review_answer()
+
+    # Field query check
+    field_result = _field_answer(question, include_local=include_local)
+    if field_result:
+        return field_result
+
     if any(word in normalized for word in ("expir", "valid until", "valid till", "expire")):
-        return _expiry_answer(question)
+        return _expiry_answer(question, include_local=include_local)
     if _is_inventory_followup(question, payload.history):
-        return _inventory_answer("list all documents")
+        return _inventory_answer("list all documents", include_local=include_local)
     if _is_inventory_question(question):
-        return _inventory_answer(question)
-    return _natural_language_answer(question, payload.history)
+        return _inventory_answer(question, include_local=include_local)
+    return _natural_language_answer(question, payload.history, include_local=include_local)

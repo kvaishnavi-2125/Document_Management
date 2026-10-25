@@ -68,6 +68,20 @@ def test_approving_review_item_moves_file_to_original_local_folder(review_store)
         ).fetchone()["count"] == 1
 
 
+def test_processing_document_cannot_be_approved(review_store):
+    db_path, _, source, document_id = review_store
+    with database.get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE documents SET status='processing' WHERE id=?",
+            (document_id,),
+        )
+
+    with pytest.raises(review_service.DocumentNotAwaitingReviewError):
+        review_service.approve_document(document_id)
+
+    assert source.is_file()
+
+
 def test_correcting_category_moves_and_renames_file(review_store):
     db_path, local_folder, source, document_id = review_store
 

@@ -1,407 +1,565 @@
-const MAX_PAGE_TEXT_LENGTH = 250_000;
-const backendInput = document.querySelector("#backend");
-const tokenInput = document.querySelector("#token");
-const folderInput = document.querySelector("#folder");
-const titleElement = document.querySelector("#page-title");
-const statusElement = document.querySelector("#status");
-const driveConnectionElement = document.querySelector("#drive-connection");
-const sourcesElement = document.querySelector("#sources");
-const reviewElement = document.querySelector("#review-items");
-const clipButton = document.querySelector("#clip");
-const saveSettingsButton = document.querySelector("#save-settings");
-const addReadOnlyButton = document.querySelector("#add-readonly");
-const addOrganizeButton = document.querySelector("#add-organize");
-const approvalCheckbox = document.querySelector("#approve-writeback");
-const documentTypeSettingSelect = document.querySelector("#custom-document-type");
-const filenameTemplateInput = document.querySelector("#filename-template");
-const customKeywordsInput = document.querySelector("#custom-keywords");
-const saveDocumentSettingsButton = document.querySelector("#save-document-settings");
+// DocVault Chrome Extension - Phase 2 UX
+// Handles 3 states: Not Connected -> Connected -> Syncing/Done
+// Folder picker, plain-language errors, retry per failed file, and recent documents list.
 
-let documentTypes = [];
-let documentSettingsByType = {};
+const backendInput = document.querySelector("#backend-input");
+const tokenInput = document.querySelector("#token-input");
+const connectionBadge = document.querySelector("#connection-badge");
+const statusToast = document.querySelector("#status-toast");
+const settingsDrawer = document.querySelector("#settings-drawer");
 
-function showStatus(message, kind = "") {
-  statusElement.textContent = message;
-  statusElement.dataset.kind = kind;
+// State views
+const stateNotConnected = document.querySelector("#state-not-connected");
+const backendOfflineCard = document.querySelector("#backend-offline-card");
+const driveNotConnectedCard = document.querySelector("#drive-not-connected-card");
+
+const stateConnected = document.querySelector("#state-connected");
+const folderDropdown = document.querySelector("#folder-dropdown");
+const activeTabFolderBox = document.querySelector("#active-tab-folder-box");
+const activeTabFolderName = document.querySelector("#active-tab-folder-name");
+const btnUseActiveTab = document.querySelector("#btn-use-active-tab");
+const manualFolderInput = document.querySelector("#manual-folder-input");
+const btnApplyManualFolder = document.querySelector("#btn-apply-manual-folder");
+const chkRecursive = document.querySelector("#chk-recursive");
+const chkWriteback = document.querySelector("#chk-writeback");
+const writebackWarning = document.querySelector("#writeback-warning");
+
+const stateSyncingDone = document.querySelector("#state-syncing-done");
+const syncInProgressCard = document.querySelector("#sync-in-progress-card");
+const syncDoneCard = document.querySelector("#sync-done-card");
+const syncFileProgress = document.querySelector("#sync-file-progress");
+
+// Metrics
+const lastSyncTimeElement = document.querySelector("#last-sync-time");
+const metricFiled = document.querySelector("#metric-filed-count");
+const metricReview = document.querySelector("#metric-review-count");
+const metricFailed = document.querySelector("#metric-failed-count");
+
+const doneFiled = document.querySelector("#done-filed-count");
+const doneReview = document.querySelector("#done-review-count");
+const doneFailed = document.querySelector("#done-failed-count");
+
+// Recent Documents
+const recentFilesList = document.querySelector("#recent-files-list");
+const recentCountElement = document.querySelector("#recent-count");
+
+// Primary Action Buttons
+const btnCheckBackend = document.querySelector("#btn-check-backend");
+const btnConnectDrive = document.querySelector("#btn-connect-drive");
+const btnSyncNow = document.querySelector("#btn-sync-now");
+const btnRefreshProgress = document.querySelector("#btn-refresh-progress");
+const btnSyncAgain = document.querySelector("#btn-sync-again");
+
+let activeDetectedFolder = null;
+let currentDriveStatus = null;
+let syncPoller = null;
+
+// Helpers
+function showToast(message, kind = "") {
+  statusToast.textContent = message;
+  statusToast.className = `status-toast ${kind}`;
 }
 
-function normalizedBackend() {
-  const value = backendInput.value.trim().replace(/\/+$/, "");
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error("Enter a valid local DocVault API address.");
-  }
-  if (
-    url.protocol !== "http:" ||
-    !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
-  ) {
-    throw new Error("For safety, the extension connects only to DocVault on this computer.");
-  }
-  return url.origin;
-}
-
-async function saveSettings() {
-  const backend = normalizedBackend();
-  const token = tokenInput.value.trim();
-  if (!token) {
-    throw new Error("Enter your DocVault API token.");
-  }
-  await chrome.storage.local.set({ backend, token });
-  return { backend, token };
+async function getStoredSettings() {
+  const data = await chrome.storage.local.get(["backend", "token"]);
+  return {
+    backend: data.backend || "http://127.0.0.1:8000",
+    token: data.token || "dev-local-token",
+  };
 }
 
 async function api(path, options = {}) {
-  const { backend, token } = await saveSettings();
-  const response = await fetch(`${backend}${path}`, {
-    ...options,
-    headers: {
-      "X-API-Token": token,
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...options.headers,
-    },
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(result.detail || `DocVault returned HTTP ${response.status}.`);
-  }
-  return result;
-}
-
-function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-function actionButton(label, className, action) {
-  const button = el("button", className, label);
-  button.type = "button";
-  button.addEventListener("click", action);
-  return button;
-}
-
-function statusLabel(value) {
-  return String(value || "unknown").replaceAll("_", " ");
-}
-
-function reviewStatus(action, result, filename) {
-  const writeback = result.drive_writeback;
-  if (!writeback) {
-    return `${action} ${filename} in DocVault. This source is read-only, so Drive was not changed.`;
-  }
-  if (writeback.status === "failed") {
-    return `${action} ${filename}, but Drive write-back failed: ${writeback.error || "retry from DocVault"}`;
-  }
-  return `${action} ${filename}; Drive organization is ${statusLabel(writeback.status)}.`;
-}
-
-function renderSources(sources) {
-  sourcesElement.replaceChildren();
-  if (!sources.length) {
-    sourcesElement.append(el("p", "muted", "No Drive folders registered yet."));
-    return;
-  }
-  for (const source of sources) {
-    const card = el("article", "card");
-    card.append(el("strong", "", source.name || source.folder_id));
-    card.append(el("p", "muted", `Sync: ${statusLabel(source.sync_status)} · ${source.sync_processed || 0}/${source.sync_total || 0}`));
-    if (source.sync_current_file) {
-      card.append(el("p", "muted", `Processing: ${source.sync_current_file}`));
-    }
-    card.append(el("p", "muted", source.writeback_enabled
-      ? "Auto-organize approved: Drive files may be renamed and moved."
-      : "Read-only import: Drive files will not be moved or renamed."));
-    if (source.last_error) card.append(el("p", "error-text", source.last_error));
-    for (const file of source.recent_files || []) {
-      const classification = file.matched_document_type
-        ? ` · ${file.matched_document_type} · ${file.matched_filename}`
-        : "";
-      const outcome = file.status === "duplicate"
-        ? `Duplicate of ${file.matched_filename || "an existing library file"}${file.matched_document_type ? ` (${file.matched_document_type})` : ""}`
-        : `${file.writeback_status === "complete"
-          ? "Organized in Drive"
-          : file.writeback_status === "failed"
-            ? "Drive write-back failed; retained for retry"
-            : statusLabel(file.status)}${classification}`;
-      card.append(el("p", "file-result", `${file.name}: ${outcome}`));
-    }
-    sourcesElement.append(card);
-  }
-}
-
-function renderReview(items) {
-  reviewElement.replaceChildren();
-  if (!items.length) {
-    reviewElement.append(el("p", "muted", "No documents are waiting for review."));
-    return;
-  }
-  for (const item of items) {
-    const card = el("article", "card");
-    card.append(el("strong", "", item.current_filename || `Document ${item.id}`));
-    card.append(el("p", "muted", `Suggested: ${item.document_type || "unclassified"} · ${item.status}`));
-
-    const typeLabel = el("label", "", "Document type");
-    const typeSelect = document.createElement("select");
-    for (const type of documentTypes) {
-      const option = document.createElement("option");
-      option.value = type;
-      option.textContent = type;
-      option.selected = type === item.document_type;
-      typeSelect.append(option);
-    }
-    typeLabel.append(typeSelect);
-
-    const filenameLabel = el("label", "", "Filename");
-    const filenameInput = document.createElement("input");
-    filenameInput.type = "text";
-    filenameInput.value = item.proposed_filename || item.current_filename || "";
-    filenameLabel.append(filenameInput);
-    card.append(typeLabel, filenameLabel);
-
-    card.append(actionButton("Save correction", "", async () => {
-      await runAction(async () => {
-        const correctedFilename = filenameInput.value.trim();
-        if (!correctedFilename) throw new Error("Enter a filename before saving the correction.");
-        const result = await api(`/api/review/${item.id}/correct`, {
-          method: "POST",
-          body: JSON.stringify({
-            document_type: typeSelect.value,
-            filename: correctedFilename,
-          }),
-        });
-        showStatus(reviewStatus("Corrected", result, correctedFilename), result.drive_writeback?.status === "failed" ? "error" : "success");
-        await refreshDriveData();
-      });
-    }));
-    card.append(actionButton("Approve suggestion", "secondary", async () => {
-      await runAction(async () => {
-        const result = await api(`/api/review/${item.id}/approve`, { method: "POST" });
-        showStatus(reviewStatus("Approved", result, item.current_filename), result.drive_writeback?.status === "failed" ? "error" : "success");
-        await refreshDriveData();
-      });
-    }));
-    reviewElement.append(card);
-  }
-}
-
-function renderDocumentSettings(settings) {
-  documentSettingsByType = Object.fromEntries(
-    settings.map((item) => [item.document_type, item]),
-  );
-  const selected = documentTypeSettingSelect.value;
-  documentTypeSettingSelect.replaceChildren();
-  for (const type of documentTypes) {
-    const option = el("option", "", type.replaceAll("_", " "));
-    option.value = type;
-    documentTypeSettingSelect.append(option);
-  }
-  if (documentTypes.includes(selected)) documentTypeSettingSelect.value = selected;
-  loadSelectedDocumentSettings();
-}
-
-function loadSelectedDocumentSettings() {
-  const settings = documentSettingsByType[documentTypeSettingSelect.value];
-  filenameTemplateInput.value = settings?.filename_template || "";
-  customKeywordsInput.value = (settings?.custom_keywords || []).join("\n");
-}
-
-async function refreshDriveData() {
-  const [drive, review, types, preferences] = await Promise.all([
-    api("/api/drive/status"),
-    api("/api/review"),
-    api("/api/email/types"),
-    api("/api/drive/document-settings"),
-  ]);
-  documentTypes = types.document_types || [];
-  renderDocumentSettings(preferences.document_types || []);
-  const connection = drive.connected
-    ? `Connected${drive.profile?.emailAddress ? ` as ${drive.profile.emailAddress}` : ""}.`
-    : drive.configured
-      ? "OAuth is configured but Drive is not connected. Connect to continue."
-      : "Google OAuth is not configured. Set up credentials in DocVault first.";
-  driveConnectionElement.textContent = connection;
-  driveConnectionElement.dataset.connected = String(Boolean(drive.connected));
-  renderSources(drive.sources || []);
-  renderReview(review.items || []);
-}
-
-async function saveDocumentSettings() {
-  const documentType = documentTypeSettingSelect.value;
-  if (!documentType) throw new Error("Choose a document type.");
-  const template = filenameTemplateInput.value.trim();
-  const keywords = customKeywordsInput.value
-    .split(/[\r\n,]+/)
-    .map((term) => term.trim())
-    .filter(Boolean);
-  const result = await api(`/api/drive/document-settings/${encodeURIComponent(documentType)}`, {
-    method: "PUT",
-    body: JSON.stringify({
-      filename_template: template || null,
-      keywords,
-    }),
-  });
-  documentSettingsByType[documentType] = result;
-  showStatus("Drive naming template and vocabulary saved for future scans.", "success");
-}
-
-async function runAction(action) {
+  const { backend, token } = await getStoredSettings();
   try {
-    await action();
-  } catch (error) {
-    showStatus(error.message || String(error), "error");
-  }
-}
-
-async function registerDriveSource(writebackEnabled) {
-  const folder = folderInput.value.trim();
-  if (!folder) throw new Error("Open a Drive folder or paste its URL or ID.");
-  if (writebackEnabled && !approvalCheckbox.checked) {
-    throw new Error("Confirm that you approve DocVault renaming and moving files in Drive.");
-  }
-  await api("/api/drive/sources", {
-    method: "POST",
-    body: JSON.stringify({
-      folder,
-      recursive: document.querySelector("#recursive").checked,
-      writeback_enabled: writebackEnabled,
-    }),
-  });
-  showStatus(
-    writebackEnabled
-      ? "Folder approved. Starting the first Drive sync…"
-      : "Folder added as read-only. Starting the first Drive sync…",
-    "success",
-  );
-  await api("/api/drive/sync", { method: "POST" });
-  await refreshDriveData();
-}
-
-async function connectDrive() {
-  showStatus("Starting Google OAuth in your browser…");
-  await api("/api/drive/connect", { method: "POST" });
-  showStatus("Google Drive connected.", "success");
-  await refreshDriveData();
-}
-
-async function syncDrive() {
-  const result = await api("/api/drive/sync", { method: "POST" });
-  showStatus(
-    result.status === "already_running"
-      ? "A Drive sync is already running."
-      : result.status === "no_sources"
-        ? "Add a Drive folder before syncing."
-        : "Drive sync queued. Refresh to see progress and results.",
-    "success",
-  );
-  await refreshDriveData();
-}
-
-async function loadCurrentPage() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id || !/^https?:/.test(tab.url || "")) {
-    titleElement.textContent = "Open a regular web page to clip it.";
-    clipButton.disabled = true;
-    return;
-  }
-  try {
-    const [page] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: () => ({ title: document.title || "", url: location.href }),
-    });
-    titleElement.textContent = page?.result?.title || page?.result?.url || "Untitled page";
-    clipButton.disabled = false;
-    const folderMatch = (tab.url || "").match(/\/folders\/([A-Za-z0-9_-]+)/);
-    if (folderMatch && new URL(tab.url).hostname === "drive.google.com") {
-      folderInput.value = tab.url;
-    }
-  } catch {
-    titleElement.textContent = "This page does not allow content capture.";
-    clipButton.disabled = true;
-  }
-}
-
-async function saveCurrentPage() {
-  clipButton.disabled = true;
-  showStatus("Reading page…");
-  try {
-    const { backend, token } = await saveSettings();
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !/^https?:/.test(tab.url || "")) {
-      throw new Error("Open a regular web page before saving.");
-    }
-    const [captured] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: (maximumLength) => {
-        const title = document.title || "Web page";
-        const url = location.href;
-        const bodyText = document.body?.innerText || "";
-        return { title, url, text: bodyText.slice(0, maximumLength), truncated: bodyText.length > maximumLength };
+    const response = await fetch(`${backend}${path}`, {
+      ...options,
+      headers: {
+        "X-API-Token": token,
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...options.headers,
       },
-      args: [MAX_PAGE_TEXT_LENGTH],
-    });
-    const page = captured?.result;
-    if (!page?.text?.trim()) throw new Error("No readable text was found on this page.");
-
-    const content = [
-      page.title,
-      `Source URL: ${page.url}`,
-      "",
-      page.text,
-      ...(page.truncated ? ["", "[Page text truncated by DocVault Web Clipper.]"] : []),
-      "",
-    ].join("\n");
-    const filename = `${(page.title || "web-page")
-      .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
-      .replace(/[. ]+$/g, "")
-      .trim()
-      .slice(0, 100) || "web-page"}.txt`;
-    const form = new FormData();
-    form.append("file", new Blob([content], { type: "text/plain;charset=utf-8" }), filename);
-    const response = await fetch(`${backend}/api/documents/upload`, {
-      method: "POST",
-      headers: { "X-API-Token": token },
-      body: form,
     });
     const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.detail || `DocVault returned HTTP ${response.status}.`);
-    showStatus(`Saved as document ${result.document_id}.`, "success");
+    if (!response.ok) {
+      const err = result.detail || `Server error (HTTP ${response.status})`;
+      throw new Error(err);
+    }
+    return result;
   } catch (error) {
-    showStatus(error.message || String(error), "error");
-  } finally {
-    clipButton.disabled = false;
+    if (error.name === "TypeError" && error.message.includes("fetch")) {
+      throw new Error("DocVault app is not reachable on this computer. Please make sure python run.py is active.");
+    }
+    throw error;
   }
 }
 
-approvalCheckbox.addEventListener("change", () => {
-  addOrganizeButton.disabled = !approvalCheckbox.checked;
-});
-saveSettingsButton.addEventListener("click", () => runAction(async () => {
-  await saveSettings();
-  showStatus("Local DocVault connection saved.", "success");
-  await refreshDriveData();
-}));
-document.querySelector("#connect-drive").addEventListener("click", () => runAction(connectDrive));
-document.querySelector("#refresh-drive").addEventListener("click", () => runAction(refreshDriveData));
-document.querySelector("#sync-drive").addEventListener("click", () => runAction(syncDrive));
-documentTypeSettingSelect.addEventListener("change", loadSelectedDocumentSettings);
-saveDocumentSettingsButton.addEventListener("click", () => runAction(saveDocumentSettings));
-addReadOnlyButton.addEventListener("click", () => runAction(() => registerDriveSource(false)));
-addOrganizeButton.addEventListener("click", () => runAction(() => registerDriveSource(true)));
-clipButton.addEventListener("click", saveCurrentPage);
+function setBadge(text, stateClass) {
+  connectionBadge.textContent = text;
+  connectionBadge.className = `badge-${stateClass}`;
+}
 
-async function loadSettings() {
-  const settings = await chrome.storage.local.get(["backend", "token"]);
-  backendInput.value = settings.backend || "http://127.0.0.1:8000";
-  tokenInput.value = settings.token || "";
-  await loadCurrentPage();
-  if (settings.token) {
-    await runAction(refreshDriveData);
+function hideAllStates() {
+  stateNotConnected.hidden = true;
+  stateConnected.hidden = true;
+  stateSyncingDone.hidden = true;
+  backendOfflineCard.hidden = true;
+  driveNotConnectedCard.hidden = true;
+  syncInProgressCard.hidden = true;
+  syncDoneCard.hidden = true;
+}
+
+// 1. Detect active Google Drive Tab
+async function detectActiveDriveTab() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || !tab.url || !tab.url.includes("drive.google.com/drive/folders/")) {
+      activeTabFolderBox.hidden = true;
+      activeDetectedFolder = null;
+      return;
+    }
+    const match = tab.url.match(/folders\/([a-zA-Z0-9_-]+)/);
+    if (match && match[1]) {
+      const folderId = match[1];
+      const title = (tab.title || "Google Drive Folder").replace(" - Google Drive", "").trim();
+      activeDetectedFolder = { id: folderId, name: title };
+      activeTabFolderName.textContent = title;
+      activeTabFolderBox.hidden = false;
+    }
+  } catch (_) {
+    activeTabFolderBox.hidden = true;
+  }
+}
+
+// 2. Fetch Drive Folders for Picker
+async function populateFolderPicker(sources) {
+  folderDropdown.innerHTML = '<option value="">Choose a folder from Google Drive...</option>';
+  try {
+    const data = await api("/api/drive/folders");
+    const folders = data.folders || [];
+    const seen = new Set();
+    
+    // Add registered sources first
+    for (const source of sources) {
+      if (!source.folder_id || seen.has(source.folder_id)) continue;
+      seen.add(source.folder_id);
+      const opt = document.createElement("option");
+      opt.value = source.folder_id;
+      opt.textContent = `★ ${source.name || source.folder_id} (Currently Watched)`;
+      opt.selected = true;
+      folderDropdown.appendChild(opt);
+    }
+
+    // Add other folders
+    for (const folder of folders) {
+      if (seen.has(folder.id)) continue;
+      seen.add(folder.id);
+      const opt = document.createElement("option");
+      opt.value = folder.id;
+      opt.textContent = `📁 ${folder.name || folder.id}`;
+      folderDropdown.appendChild(opt);
+    }
+  } catch (_) {
+    // If folder list is not available, populate from registered sources
+    for (const source of sources) {
+      const opt = document.createElement("option");
+      opt.value = source.folder_id;
+      opt.textContent = `📁 ${source.name || source.folder_id}`;
+      opt.selected = true;
+      folderDropdown.appendChild(opt);
+    }
+  }
+}
+
+// 3. Render Recent Documents with Status and Open in DocVault
+function renderRecentDocuments(sources) {
+  recentFilesList.innerHTML = "";
+  let allFiles = [];
+
+  for (const source of sources) {
+    for (const file of source.recent_files || []) {
+      allFiles.push({
+        ...file,
+        sourceName: source.name,
+      });
+    }
+  }
+
+  if (allFiles.length === 0) {
+    recentFilesList.innerHTML = '<p class="muted empty-placeholder">No documents synced yet. Connect and sync to see files here.</p>';
+    recentCountElement.textContent = "";
+    return;
+  }
+
+  recentCountElement.textContent = `(${allFiles.length})`;
+
+  for (const file of allFiles.slice(0, 10)) {
+    const item = document.createElement("div");
+    item.className = "recent-file-item";
+
+    const isFailed = file.status === "failed";
+    const isNeedsReview = file.status === "needs_review" || file.status === "review_recommended";
+    const statusText = isFailed
+      ? "Failed"
+      : isNeedsReview
+        ? "Needs Review"
+        : file.status === "duplicate"
+          ? "Duplicate"
+          : "Filed";
+
+    const badgeClass = isFailed ? "badge-failed" : isNeedsReview ? "badge-review" : "badge-filed";
+    const typeLabel = file.matched_document_type ? file.matched_document_type.replace(/_/g, " ").toUpperCase() : "Document";
+
+    item.innerHTML = `
+      <div class="recent-file-top">
+        <span class="recent-file-name" title="${file.name || 'Unnamed'}">${file.name || "Document"}</span>
+        <span class="badge ${badgeClass}">${statusText}</span>
+      </div>
+      <div class="recent-file-bottom">
+        <span class="recent-file-type">${typeLabel}</span>
+        <div class="recent-actions"></div>
+      </div>
+    `;
+
+    const actionsDiv = item.querySelector(".recent-actions");
+
+    if (isFailed && file.drive_file_id) {
+      const retryBtn = document.createElement("button");
+      retryBtn.className = "btn-file-action btn-retry";
+      retryBtn.textContent = "Retry";
+      retryBtn.title = file.last_error || "Retry processing this file";
+      retryBtn.addEventListener("click", () => retryFile(file.drive_file_id, file.name));
+      actionsDiv.appendChild(retryBtn);
+    }
+
+    if (file.document_id) {
+      const openBtn = document.createElement("button");
+      openBtn.className = "btn-file-action";
+      openBtn.textContent = "Open in DocVault";
+      openBtn.title = "Show file in Windows Explorer";
+      openBtn.addEventListener("click", () => openDocument(file.document_id, file.name));
+      actionsDiv.appendChild(openBtn);
+    }
+
+    recentFilesList.appendChild(item);
+  }
+}
+
+// 4. Retry single failed file
+async function retryFile(driveFileId, filename) {
+  showToast(`Retrying ${filename || 'file'}...`);
+  try {
+    await api(`/api/drive/files/${encodeURIComponent(driveFileId)}/reprocess`, { method: "POST" });
+    showToast(`Retrying ${filename}. Sync will re-evaluate contents.`, "success");
+    await refreshState();
+  } catch (err) {
+    showToast(`Retry failed: ${err.message}`, "error");
+  }
+}
+
+// 5. Open document in desktop app / Windows Explorer
+async function openDocument(documentId, filename) {
+  showToast(`Opening ${filename || 'document'}...`);
+  try {
+    await api(`/api/documents/${documentId}/open-folder`, { method: "POST" });
+    showToast(`Opened folder containing ${filename}.`, "success");
+  } catch (_) {
+    // If open-folder is not available, open preview in new tab
+    const { backend } = await getStoredSettings();
+    chrome.tabs.create({ url: `${backend}/api/documents/${documentId}/preview` });
+  }
+}
+
+// 6. Update counts and metrics
+function updateMetrics(sources) {
+  let filedCount = 0;
+  let reviewCount = 0;
+  let failedCount = 0;
+  let lastSyncStr = "Never synced";
+
+  for (const source of sources) {
+    for (const file of source.recent_files || []) {
+      if (file.status === "failed") {
+        failedCount++;
+      } else if (file.status === "needs_review" || file.status === "review_recommended") {
+        reviewCount++;
+      } else if (file.status === "processed" || file.status === "approved") {
+        filedCount++;
+      }
+    }
+    if (source.last_sync) {
+      try {
+        const d = new Date(source.last_sync);
+        lastSyncStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      } catch (_) {
+        lastSyncStr = source.last_sync;
+      }
+    }
+  }
+
+  metricFiled.textContent = filedCount;
+  metricReview.textContent = reviewCount;
+  metricFailed.textContent = failedCount;
+
+  doneFiled.textContent = filedCount;
+  doneReview.textContent = reviewCount;
+  doneFailed.textContent = failedCount;
+
+  lastSyncTimeElement.textContent = `Last synced: ${lastSyncStr}`;
+}
+
+// 7. Check if any source is actively syncing
+function isSyncing(sources) {
+  return sources.some(s => s.sync_status === "running" || s.sync_status === "in_progress");
+}
+
+// 8. Main State Controller
+async function refreshState() {
+  hideAllStates();
+
+  // Test local backend connection
+  let statusData;
+  try {
+    statusData = await api("/api/drive/status");
+  } catch (err) {
+    // STATE 1A: Backend Not Connected
+    setBadge("Offline", "offline");
+    stateNotConnected.hidden = false;
+    backendOfflineCard.hidden = false;
+    showToast("Local DocVault is offline.", "error");
+    return;
+  }
+
+  currentDriveStatus = statusData;
+
+  // Check Google Drive OAuth status
+  if (!statusData.connected) {
+    // STATE 1B: Drive Not Connected (Backend Online)
+    setBadge("Ready", "online");
+    stateNotConnected.hidden = false;
+    driveNotConnectedCard.hidden = false;
+    showToast("DocVault connected. Connect Google Drive to begin.", "success");
+    return;
+  }
+
+  const sources = statusData.sources || [];
+  updateMetrics(sources);
+  renderRecentDocuments(sources);
+
+  // Check if currently syncing
+  if (isSyncing(sources)) {
+    // STATE 3A: SYNCING IN PROGRESS
+    setBadge("Syncing...", "syncing");
+    stateSyncingDone.hidden = false;
+    syncInProgressCard.hidden = false;
+
+    const activeSource = sources.find(s => s.sync_current_file);
+    if (activeSource && activeSource.sync_current_file) {
+      syncFileProgress.textContent = `Processing: ${activeSource.sync_current_file}`;
+    } else {
+      syncFileProgress.textContent = "Organizing documents from your Google Drive...";
+    }
+
+    if (!syncPoller) {
+      syncPoller = setInterval(refreshState, 2500);
+    }
+    return;
   } else {
-    driveConnectionElement.textContent = "Save your local API token to connect to Drive.";
+    if (syncPoller) {
+      clearInterval(syncPoller);
+      syncPoller = null;
+    }
+  }
+
+  // STATE 2: CONNECTED & IDLE
+  setBadge("Connected", "online");
+  stateConnected.hidden = false;
+  await detectActiveDriveTab();
+  await populateFolderPicker(sources);
+
+  // Check writeback status of primary source
+  if (sources.length > 0) {
+    chkWriteback.checked = Boolean(sources[0].writeback_enabled);
+    writebackWarning.hidden = !chkWriteback.checked;
   }
 }
 
-loadSettings().catch((error) => showStatus(error.message || String(error), "error"));
+// Event Listeners
+
+// 1. Settings Drawer Toggle
+document.querySelector("#toggle-settings-btn").addEventListener("click", () => {
+  settingsDrawer.hidden = !settingsDrawer.hidden;
+});
+
+document.querySelector("#close-settings-btn").addEventListener("click", () => {
+  settingsDrawer.hidden = true;
+});
+
+document.querySelector("#save-settings-btn").addEventListener("click", async () => {
+  const backend = backendInput.value.trim().replace(/\/+$/, "");
+  const token = tokenInput.value.trim();
+  await chrome.storage.local.set({ backend, token });
+  settingsDrawer.hidden = true;
+  showToast("Connection settings saved.", "success");
+  await refreshState();
+});
+
+document.querySelector("#reset-settings-btn").addEventListener("click", async () => {
+  backendInput.value = "http://127.0.0.1:8000";
+  tokenInput.value = "dev-local-token";
+  await chrome.storage.local.set({ backend: "http://127.0.0.1:8000", token: "dev-local-token" });
+  showToast("Reset to local defaults.", "success");
+  await refreshState();
+});
+
+// Copy run command
+document.querySelector("#copy-command-btn").addEventListener("click", () => {
+  navigator.clipboard.writeText("python run.py");
+  showToast("Command copied to clipboard!", "success");
+});
+
+// Primary Button 1A: Check Connection
+btnCheckBackend.addEventListener("click", async () => {
+  btnCheckBackend.disabled = true;
+  btnCheckBackend.textContent = "Checking...";
+  await refreshState();
+  btnCheckBackend.disabled = false;
+  btnCheckBackend.textContent = "Check Connection";
+});
+
+// Primary Button 1B: Connect Google Drive (OAuth)
+btnConnectDrive.addEventListener("click", async () => {
+  btnConnectDrive.disabled = true;
+  btnConnectDrive.textContent = "Opening Google Sign-In...";
+  showToast("Starting Google authentication in your browser...");
+  try {
+    await api("/api/drive/connect", { method: "POST" });
+    showToast("Google Drive connected successfully!", "success");
+    await refreshState();
+  } catch (err) {
+    showToast(err.message, "error");
+    btnConnectDrive.disabled = false;
+    btnConnectDrive.textContent = "Connect Google Drive";
+  }
+});
+
+// Writeback warning toggle
+chkWriteback.addEventListener("change", () => {
+  writebackWarning.hidden = !chkWriteback.checked;
+});
+
+// Folder Selection: Active Tab Shortcut
+btnUseActiveTab.addEventListener("click", async () => {
+  if (!activeDetectedFolder) return;
+  btnUseActiveTab.disabled = true;
+  showToast(`Adding folder “${activeDetectedFolder.name}”...`);
+  try {
+    await api("/api/drive/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        folder: activeDetectedFolder.id,
+        name: activeDetectedFolder.name,
+        recursive: chkRecursive.checked,
+        writeback_enabled: chkWriteback.checked,
+      }),
+    });
+    showToast(`Folder “${activeDetectedFolder.name}” approved. Starting sync...`, "success");
+    await api("/api/drive/sync", { method: "POST" });
+    await refreshState();
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btnUseActiveTab.disabled = false;
+  }
+});
+
+// Folder Selection: Dropdown Changed
+folderDropdown.addEventListener("change", async () => {
+  const folderId = folderDropdown.value;
+  if (!folderId) return;
+  const folderText = folderDropdown.options[folderDropdown.selectedIndex]?.textContent || folderId;
+  showToast(`Setting folder ${folderText}...`);
+  try {
+    await api("/api/drive/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        folder: folderId,
+        recursive: chkRecursive.checked,
+        writeback_enabled: chkWriteback.checked,
+      }),
+    });
+    showToast("Folder selected.", "success");
+    await refreshState();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+// Manual Folder Apply
+btnApplyManualFolder.addEventListener("click", async () => {
+  const input = manualFolderInput.value.trim();
+  if (!input) return;
+  showToast("Registering Drive folder...");
+  try {
+    await api("/api/drive/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        folder: input,
+        recursive: chkRecursive.checked,
+        writeback_enabled: chkWriteback.checked,
+      }),
+    });
+    showToast("Folder added successfully.", "success");
+    manualFolderInput.value = "";
+    await refreshState();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+// Primary Button 2: Sync Documents Now
+btnSyncNow.addEventListener("click", async () => {
+  btnSyncNow.disabled = true;
+  btnSyncNow.textContent = "Starting Sync...";
+  showToast("Queueing Google Drive sync...");
+  try {
+    const res = await api("/api/drive/sync", { method: "POST" });
+    if (res.status === "no_sources") {
+      showToast("Please choose a folder to sync first.", "error");
+    } else {
+      showToast("Sync started.", "success");
+    }
+    await refreshState();
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btnSyncNow.disabled = false;
+    btnSyncNow.textContent = "Sync Documents Now";
+  }
+});
+
+// Primary Button 3A: Refresh Progress
+btnRefreshProgress.addEventListener("click", async () => {
+  await refreshState();
+});
+
+// Primary Button 3B: Sync Again
+btnSyncAgain.addEventListener("click", async () => {
+  btnSyncAgain.disabled = true;
+  showToast("Starting new sync...");
+  try {
+    await api("/api/drive/sync", { method: "POST" });
+    await refreshState();
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btnSyncAgain.disabled = false;
+  }
+});
+
+// Initial boot
+(async () => {
+  const { backend, token } = await getStoredSettings();
+  backendInput.value = backend;
+  tokenInput.value = token;
+  await refreshState();
+})();

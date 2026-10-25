@@ -53,6 +53,10 @@ def test_search_filters_by_file_extension_and_drive_source(tmp_path):
     try:
         results = search_documents(file_type="pdf", drive_only=True)["results"]
         assert any(item["id"] == doc_id for item in results)
+        assert doc_id not in [
+            item["id"]
+            for item in search_documents(file_type="pdf", local_only=True)["results"]
+        ]
         assert doc_id not in [item["id"] for item in search_documents(file_type="jpg")["results"]]
     finally:
         with get_connection() as conn:

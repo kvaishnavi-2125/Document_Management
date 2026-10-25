@@ -41,6 +41,15 @@ def isolated_processor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "get_connection",
         lambda: database.get_connection(db_path),
     )
+    monkeypatch.setattr(
+        review_service,
+        "get_settings",
+        lambda: SimpleNamespace(
+            review_dir=tmp_path / "review",
+            inbox_dir=tmp_path / "inbox",
+            organized_dir=tmp_path / "organized",
+        ),
+    )
     monkeypatch.setattr(executor, "encrypt_file_at_rest", lambda path: None)
     monkeypatch.setattr(
         review_service,
@@ -312,8 +321,8 @@ def test_review_approval_moves_legacy_inbox_proposal_to_organized(
     document_id = processor.process_document(source, folder_override="Identity")
     with database.get_connection(isolated_processor) as conn:
         conn.execute(
-            "UPDATE documents SET proposed_folder=? WHERE id=?",
-            (str(inbox / "Identity"), document_id),
+            "UPDATE documents SET proposed_folder=?,proposed_filename=? WHERE id=?",
+            (str(inbox / "Identity"), source.name, document_id),
         )
 
     approved = review_service.approve_document(document_id)

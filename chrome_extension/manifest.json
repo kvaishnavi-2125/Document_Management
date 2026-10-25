@@ -4,10 +4,9 @@
   "description": "Classify, organize, deduplicate, and review Google Drive documents with DocVault.",
   "version": "0.1.0",
   "permissions": [
-    "activeTab",
     "downloads",
-    "scripting",
-    "storage"
+    "storage",
+    "activeTab"
   ],
   "background": {
     "service_worker": "service_worker.js"

@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from starlette.datastructures import UploadFile
 
 from docvault.agent.api import routes_documents, routes_tools
+from docvault.agent.cloud import google_drive
 from docvault.agent.core import config, database, watched_folders
 from docvault.agent.core.protection import read_file_bytes
 from docvault.agent.pipeline.evaluation import run_synthetic_evaluation
@@ -25,6 +26,7 @@ def isolated_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     database.init_db(db_path)
     monkeypatch.setattr(watched_folders, "get_connection", lambda: database.get_connection(db_path))
     monkeypatch.setattr(routes_tools, "get_connection", lambda: database.get_connection(db_path))
+    monkeypatch.setattr(google_drive, "get_connection", lambda: database.get_connection(db_path))
     return db_path
 
 
@@ -120,6 +122,66 @@ def test_agent_runtime_watcher_start_stop_uses_only_temporary_folder(
     finally:
         agent.stop()
     assert not agent.observers[0].is_alive()
+
+
+def test_agent_runtime_local_mode_skips_drive_and_notification_threads(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(runtime, "configure_logging", lambda: None)
+    monkeypatch.setattr(runtime, "init_db", lambda: None)
+    monkeypatch.setattr(runtime, "load_watch_targets", lambda: [])
+
+    class FakeWorker:
+        def __init__(self, *_args):
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+        def join(self, timeout=None):
+            del timeout
+
+    monkeypatch.setattr(runtime, "Worker", FakeWorker)
+    agent = runtime.AgentRuntime(start_api=False, mode="local")
+
+    agent.start()
+    try:
+        assert agent.worker is not None and agent.worker.started
+        assert agent.drive_thread is None
+        assert agent.notifications_thread is None
+    finally:
+        agent.stop()
+
+
+def test_agent_runtime_drive_mode_skips_local_watchers_and_worker(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(runtime, "configure_logging", lambda: None)
+    monkeypatch.setattr(runtime, "init_db", lambda: None)
+    monkeypatch.setattr(
+        runtime,
+        "load_watch_targets",
+        lambda: pytest.fail("Drive mode must not load local watched folders"),
+    )
+
+    class FakeThread:
+        def __init__(self, *_args, **_kwargs):
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+    monkeypatch.setattr(runtime.threading, "Thread", FakeThread)
+    agent = runtime.AgentRuntime(start_api=False, mode="drive")
+
+    agent.start()
+    try:
+        assert agent.worker is None
+        assert agent.observers == []
+        assert agent.drive_thread is not None and agent.drive_thread.started
+        assert agent.notifications_thread is not None and agent.notifications_thread.started
+    finally:
+        agent.stop()
 
 
 def test_multi_import_reports_per_file_results_and_enforces_size_limit(
@@ -246,7 +308,11 @@ def test_local_retrieval_works_without_local_model(monkeypatch: pytest.MonkeyPat
             local_generation_enabled=False,
         ),
     )
-    monkeypatch.setattr(routes_tools, "search_documents", lambda query: {"results": []})
+    monkeypatch.setattr(
+        routes_tools,
+        "search_documents",
+        lambda query, *, local_only=False: {"results": []},
+    )
     response = routes_tools.ask_local_documents(
         routes_tools.QuestionPayload(question="find passport")
     )
@@ -267,7 +333,9 @@ def test_local_retrieval_returns_cited_excerpts(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(
         routes_tools,
         "search_documents",
-        lambda query: observed.update({"query": query})
+        lambda query, *, local_only=False: observed.update(
+            {"query": query, "local_only": local_only}
+        )
         or {
             "results": [
                 {

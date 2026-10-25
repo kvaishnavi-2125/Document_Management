@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 import venv
+import argparse
 from pathlib import Path
 
 
@@ -22,8 +23,17 @@ PYTHON_VERSION_CHECK = "import sys; print(f'{sys.version_info.major}.{sys.versio
 PYTHON_EXECUTABLE = "import sys; print(sys.executable)"
 
 
-def main() -> int:
-    print("Starting DocVault...")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Start DocVault in the mode you need.")
+    parser.add_argument(
+        "--mode",
+        choices=("both", "local", "drive"),
+        default="both",
+        help="both opens Flutter and enables Drive; local skips Drive sync; drive runs only the backend for the Chrome extension.",
+    )
+    args = parser.parse_args(argv)
+    mode = args.mode
+    print(f"Starting DocVault in {mode} mode...")
     python = ensure_python_environment()
     backend_process = None
     try:
@@ -32,10 +42,22 @@ def main() -> int:
                 print("Port 8000 is already in use, but it does not look like DocVault.")
                 print("Close the process using port 8000 or change DOCVAULT_PORT.")
                 return 1
+            if mode != "both":
+                print(
+                    f"A DocVault backend is already running. Stop it before starting "
+                    f"in {mode} mode so the selected mode can take effect."
+                )
+                return 1
             print("DocVault backend is already running.")
         else:
-            backend_process = start_backend(python)
-            wait_for_backend()
+            backend_process = start_backend(python, mode)
+            wait_for_backend(backend_process)
+
+        if mode == "drive":
+            print("Drive dashboard is ready. Use the DocVault Chrome extension; press Ctrl+C to stop.")
+            while backend_process is None or backend_process.poll() is None:
+                time.sleep(1)
+            return int(backend_process.returncode or 0)
 
         flutter = find_flutter()
         if not flutter:
@@ -141,19 +163,34 @@ def dependency_available(python: Path, module: str) -> bool:
     return result.returncode == 0
 
 
-def start_backend(python: Path) -> subprocess.Popen:
+def start_backend(python: Path, mode: str = "both") -> subprocess.Popen:
     print("Starting DocVault backend...")
-    return subprocess.Popen([str(python), str(ROOT / "main.py")], cwd=ROOT)
+    return subprocess.Popen(
+        [str(python), str(ROOT / "main.py"), "--mode", mode],
+        cwd=ROOT,
+    )
 
 
-def wait_for_backend(timeout_seconds: int = 45) -> None:
+def wait_for_backend(
+    backend_process: subprocess.Popen | None = None,
+    timeout_seconds: int = 120,
+) -> None:
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
         if backend_is_healthy():
             print("Backend connected.")
             return
+        if backend_process is not None:
+            return_code = backend_process.poll()
+            if return_code is not None:
+                raise RuntimeError(
+                    f"Backend stopped during startup with exit code {return_code}."
+                )
         time.sleep(1)
-    raise RuntimeError("Backend did not become ready in time.")
+    raise RuntimeError(
+        f"Backend did not become ready in {timeout_seconds} seconds. "
+        "Check the backend output above for the startup error."
+    )
 
 
 def backend_is_healthy() -> bool:

@@ -13,9 +13,13 @@ from docvault.agent.cloud.google_drive import (
     add_drive_source,
     connect_google_drive,
     drive_status,
+    get_drive_file_info,
+    get_drive_document_info,
     list_drive_sources,
+    list_drive_user_folders,
     queue_drive_sync,
     remove_drive_source,
+    retry_drive_file,
     sync_drive_sources,
     update_drive_source,
     writeback_drive_document,
@@ -61,6 +65,36 @@ def status():
 @router.get("/progress")
 def progress():
     return {"sources": list_drive_sources()}
+
+
+@router.get("/documents/{document_id}")
+def document_info(document_id: int):
+    try:
+        return get_drive_document_info(document_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, "Could not refresh the Google Drive document name") from exc
+
+
+@router.get("/files/{drive_file_id}")
+def drive_file_info(drive_file_id: str):
+    try:
+        return get_drive_file_info(drive_file_id)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, "Could not refresh the Google Drive document name") from exc
+
+
+@router.post("/files/{drive_file_id}/reprocess")
+def reprocess_drive_file(drive_file_id: str):
+    try:
+        return retry_drive_file(drive_file_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, "Could not reprocess this Google Drive document") from exc
 
 
 @router.get("/categories")
@@ -196,6 +230,15 @@ def connect():
         return connect_google_drive()
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/folders")
+def drive_folders():
+    try:
+        return {"folders": list_drive_user_folders()}
+    except Exception as exc:  # noqa: BLE001
+        return {"folders": [], "error": str(exc)}
+
 
 
 @router.post("/sources")

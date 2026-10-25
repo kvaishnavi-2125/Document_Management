@@ -19,6 +19,11 @@ from docvault.agent.core.watched_folders import (
 from docvault.agent.runtime import reload_current_runtime_watchers
 
 from .auth import require_token
+from .routes_drive import (
+    DriveDocumentSettingsPayload,
+    document_settings as get_document_settings,
+    update_document_settings,
+)
 
 router = APIRouter(prefix="/api", tags=["system"])
 
@@ -65,6 +70,22 @@ def watched_folders():
         "folders": [str(path) for path in effective_watch_folders()],
         "items": records,
     }
+
+
+@router.get("/document-settings", dependencies=[Depends(require_token)])
+def local_document_settings():
+    return get_document_settings()
+
+
+@router.put(
+    "/document-settings/{document_type}",
+    dependencies=[Depends(require_token)],
+)
+def update_local_document_settings(
+    document_type: str,
+    payload: DriveDocumentSettingsPayload,
+):
+    return update_document_settings(document_type, payload)
 
 
 @router.post("/watch/folders", dependencies=[Depends(require_token)])

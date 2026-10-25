@@ -1,11 +1,24 @@
 .venv*/
 __pycache__/
 *.pyc
-.env
 logs/
-data/database/*.db
-data/database/*.db-*
-data/organized/*
-data/review/*
-data/failed/*
-!data/**/.gitkeep
+.pytest_tmp/
+
+# Secrets and credentials
+.env
+.env.*
+*.dpapi
+*credential*.json
+*token*.json
+config/google_credentials.json
+config/*_credentials.json
+data/database/google_drive_token.json
+
+# Ignore all user documents, databases, and runtime data
+data/*
+!data/samples/
+!data/database/
+data/database/*
+!data/database/.gitkeep
+!data/database/watched_folders.json
+!data/samples/**

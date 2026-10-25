@@ -104,26 +104,18 @@ def connect_google_drive() -> dict[str, Any]:
         client_config_bytes,
         "Google Drive OAuth client credentials",
     )
-    profile = _about()
-    return {"connected": True, "profile": profile}
+    return {"connected": True}
 
 
 def drive_status() -> dict[str, Any]:
     init_db()
     sources = list_drive_sources()
-    profile = None
-    if google_drive_available() and is_configured() and is_connected():
-        try:
-            profile = _about()
-        except Exception as exc:  # noqa: BLE001
-            profile = {"error": str(exc)}
     return {
         "available": google_drive_available(),
         "configured": is_configured(),
         "connected": is_connected(),
         "credentials_path": str(credentials_path()),
         "token_path": str(token_path()),
-        "profile": profile,
         "sources": sources,
     }
 
@@ -402,14 +394,45 @@ def _download_and_process(service, source_id: int, item: dict[str, Any]) -> str:
     with get_connection() as conn:
         existing_drive = conn.execute(
             """
-            SELECT f.document_id,f.status,f.writeback_status,s.writeback_enabled
+            SELECT f.document_id,f.status,f.writeback_status,f.modified_time,
+                   f.md5_checksum,s.writeback_enabled
             FROM drive_files f
             JOIN drive_sources s ON s.id=f.source_id
-            WHERE f.drive_file_id=? AND f.modified_time=?
+            WHERE f.drive_file_id=?
             """,
-            (file_id, modified_time),
+            (file_id,),
         ).fetchone()
-        if existing_drive and existing_drive["status"] in {"processed", "duplicate"}:
+        content_unchanged = bool(
+            existing_drive
+            and md5_checksum
+            and existing_drive["md5_checksum"] == md5_checksum
+        )
+        timestamp_unchanged = bool(
+            existing_drive and existing_drive["modified_time"] == modified_time
+        )
+        if (
+            existing_drive
+            and existing_drive["status"] in {"processed", "duplicate"}
+            and (content_unchanged or timestamp_unchanged)
+        ):
+            with get_connection() as conn:
+                conn.execute(
+                    """
+                    UPDATE drive_files
+                    SET name=?,mime_type=?,md5_checksum=COALESCE(?,md5_checksum),
+                        modified_time=COALESCE(?,modified_time),
+                        parent_folder_id=COALESCE(?,parent_folder_id)
+                    WHERE drive_file_id=?
+                    """,
+                    (
+                        name,
+                        mime_type,
+                        md5_checksum,
+                        modified_time,
+                        (item.get("parents") or [None])[0],
+                        file_id,
+                    ),
+                )
             if (
                 existing_drive["status"] == "processed"
                 and existing_drive["writeback_enabled"]
@@ -594,20 +617,101 @@ def materialize_drive_document(document_id: int) -> Iterator[Path]:
         downloaded_path.unlink(missing_ok=True)
 
 
-def download_drive_document(document_id: int) -> Path:
+def download_drive_document(
+    document_id: int,
+    *,
+    refresh_tracking: bool = False,
+) -> Path:
+    item = get_drive_document_info(document_id)
+    service = _service()
+    local_path = _download_file(service, item)
+    if refresh_tracking:
+        with get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE drive_files
+                SET name=?,mime_type=?,md5_checksum=COALESCE(?,md5_checksum),
+                    modified_time=COALESCE(?,modified_time),local_path=?
+                WHERE drive_file_id=?
+                """,
+                (
+                    item.get("name") or item["id"],
+                    item.get("mimeType"),
+                    item.get("md5Checksum"),
+                    item.get("modifiedTime"),
+                    str(local_path),
+                    item["id"],
+                ),
+            )
+    return local_path
+
+
+def get_drive_file_info(drive_file_id: str) -> dict[str, Any]:
+    item = _service().files().get(
+        fileId=drive_file_id,
+        fields="id,name,mimeType,md5Checksum,modifiedTime,parents",
+    ).execute()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE drive_files
+            SET name=?,mime_type=?,md5_checksum=COALESCE(?,md5_checksum),
+                modified_time=COALESCE(?,modified_time),
+                parent_folder_id=COALESCE(?,parent_folder_id)
+            WHERE drive_file_id=?
+            """,
+            (
+                item.get("name") or drive_file_id,
+                item.get("mimeType"),
+                item.get("md5Checksum"),
+                item.get("modifiedTime"),
+                (item.get("parents") or [None])[0],
+                drive_file_id,
+            ),
+        )
+    return item
+
+
+def get_drive_document_info(document_id: int) -> dict[str, Any]:
     with get_connection() as conn:
         row = conn.execute(
             "SELECT drive_file_id FROM drive_files WHERE document_id=?",
             (document_id,),
         ).fetchone()
     if row is None:
-        raise FileNotFoundError(f"Document {document_id} is not linked to Google Drive")
+        raise FileNotFoundError(
+            f"Document {document_id} is not linked to Google Drive"
+        )
+
+    return get_drive_file_info(row["drive_file_id"])
+
+
+def retry_drive_file(drive_file_id: str) -> dict[str, Any]:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT source_id,status FROM drive_files WHERE drive_file_id=?",
+            (drive_file_id,),
+        ).fetchone()
+    if row is None:
+        raise FileNotFoundError(f"Drive file is not tracked: {drive_file_id}")
+    if row["status"] != "failed":
+        raise ValueError("Only failed Drive documents can be retried here")
+
     service = _service()
     item = service.files().get(
-        fileId=row["drive_file_id"],
-        fields="id,name,mimeType",
+        fileId=drive_file_id,
+        fields="id,name,mimeType,md5Checksum,modifiedTime,parents",
     ).execute()
-    return _download_file(service, item)
+    result = _download_and_process(service, int(row["source_id"]), item)
+    with get_connection() as conn:
+        refreshed = conn.execute(
+            "SELECT last_error FROM drive_files WHERE drive_file_id=?",
+            (drive_file_id,),
+        ).fetchone()
+    return {
+        "status": result,
+        "error": refreshed["last_error"] if result == "failed" and refreshed else None,
+    }
 
 
 def _list_files(service, folder_id: str, *, recursive: bool) -> list[dict[str, Any]]:
@@ -746,15 +850,19 @@ def writeback_drive_document(document_id: int) -> dict[str, Any]:
             body={"name": target_name},
             addParents=category_id,
             removeParents=",".join(parent for parent in existing_parents if parent != category_id),
-            fields="id,name,parents",
+            fields="id,name,parents,modifiedTime,md5Checksum",
         ).execute()
     elif remote.get("name") != target_name:
         service.files().update(
             fileId=row["drive_file_id"],
             body={"name": target_name},
-            fields="id,name,parents",
+            fields="id,name,parents,modifiedTime,md5Checksum",
         ).execute()
 
+    updated_remote = service.files().get(
+        fileId=row["drive_file_id"],
+        fields="id,modifiedTime,md5Checksum",
+    ).execute()
     try:
         _remove_local_drive_copies(document_id, row["drive_file_id"])
     except OSError as exc:
@@ -772,8 +880,18 @@ def writeback_drive_document(document_id: int) -> dict[str, Any]:
 
     with get_connection() as conn:
         conn.execute(
-            "UPDATE drive_files SET writeback_status='complete',last_error=NULL WHERE drive_file_id=?",
-            (row["drive_file_id"],),
+            """
+            UPDATE drive_files
+            SET writeback_status='complete',last_error=NULL,
+                modified_time=COALESCE(?,modified_time),
+                md5_checksum=COALESCE(?,md5_checksum)
+            WHERE drive_file_id=?
+            """,
+            (
+                updated_remote.get("modifiedTime"),
+                updated_remote.get("md5Checksum"),
+                row["drive_file_id"],
+            ),
         )
         write_audit(
             conn,
@@ -818,11 +936,6 @@ def _remove_local_drive_copies(document_id: int, drive_file_id: str) -> None:
         )
 
 
-def _about() -> dict[str, Any]:
-    service = _service()
-    return service.about().get(fields="user,storageQuota").execute()
-
-
 def _service():
     if not google_drive_available():
         raise RuntimeError("Install Google Drive dependencies with: pip install -r requirements.txt")
@@ -851,3 +964,26 @@ def _service():
     if not credentials.valid:
         raise RuntimeError("Google Drive token is invalid. Connect again.")
     return build("drive", "v3", credentials=credentials, cache_discovery=False)
+
+
+def list_drive_user_folders() -> list[dict[str, str]]:
+    init_db()
+    if not is_connected():
+        return []
+    try:
+        service = _service()
+        res = (
+            service.files()
+            .list(
+                q="mimeType='application/vnd.google-apps.folder' and trashed=false",
+                fields="files(id, name, modifiedTime)",
+                pageSize=50,
+                orderBy="modifiedTime desc",
+            )
+            .execute()
+        )
+        return [{"id": f["id"], "name": f["name"]} for f in res.get("files", [])]
+    except Exception:
+        sources = list_drive_sources()
+        return [{"id": s.get("folder_id", ""), "name": s.get("name", "")} for s in sources if s.get("folder_id")]
+

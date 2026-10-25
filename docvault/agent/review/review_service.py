@@ -9,6 +9,7 @@ from docvault.agent.core.audit import write_audit
 from docvault.agent.core.categories import require_category
 from docvault.agent.core.config import get_doc_types, get_settings
 from docvault.agent.core.database import get_connection, json_dumps, row_to_dict
+from docvault.agent.core.document_sources import local_only_document_predicate
 from docvault.agent.core.privacy import mask_aadhaar, mask_sensitive_document_payload
 from docvault.agent.email_service import queue_automatic_email_actions
 from docvault.agent.pipeline.executor import move_document
@@ -22,10 +23,20 @@ _LEARNING_STOP_WORDS = {
 }
 
 
-def list_review_items() -> list[dict[str, Any]]:
+class DocumentNotAwaitingReviewError(ValueError):
+    pass
+
+
+def list_review_items(*, local_only: bool = False) -> list[dict[str, Any]]:
+    source_filter = (
+        f" AND {local_only_document_predicate()}"
+        if local_only
+        else ""
+    )
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM documents WHERE status IN ('needs_review','review_recommended') ORDER BY modified_at DESC"
+            "SELECT * FROM documents WHERE status IN ('needs_review','review_recommended')"
+            f"{source_filter} ORDER BY modified_at DESC"
         ).fetchall()
         return [_review_payload(conn, row["id"]) for row in rows]
 
@@ -40,6 +51,10 @@ def approve_document(document_id: int) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM documents WHERE id=?", (document_id,)).fetchone()
         if row is None:
             raise ValueError(f"Document not found: {document_id}")
+        if row["status"] not in {"needs_review", "review_recommended"}:
+            raise DocumentNotAwaitingReviewError(
+                f"Document is not awaiting review: {document_id}"
+            )
         source_folder = Path(row["original_path"]).parent
         settings = get_settings()
         destination_dir = route_folder(row["document_type"], source_folder)

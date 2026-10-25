@@ -2,7 +2,7 @@
 
 DocVault is a local document-intelligence agent for Windows 10/11 and Python 3.12. It watches only folders explicitly approved by the user, processes PDFs, images, DOCX, HTML, and text files locally, classifies documents with explainable rules, extracts fields, safely renames/routes files, stores metadata in SQLite, exposes FTS5 search, and serves a local FastAPI API.
 
-This build covers the local document workflow, desktop review UI, Windows WIA scanning, optional Google Drive import with per-source write-back, and a Chrome Web Clipper for saving the current page's readable text into the local library. Email intake/actions, correction-driven keyword learning, Windows notifications, weekly digests, masked Aadhaar previews, DPAPI-backed encryption at rest, dry-run organization, and PDF merging are also implemented. Remote generative AI is optional and loopback-only.
+This build covers local document workflows in the Flutter desktop app, Windows WIA scanning, and a Chrome extension for Google Drive organization and email connections. The Flutter app manages local files and folders only; Drive and email connection controls are in the extension used alongside Google Drive. Email intake/actions, correction-driven keyword learning, Windows notifications, weekly digests, masked Aadhaar previews, DPAPI-backed encryption at rest, dry-run organization, and PDF merging are also implemented. Remote generative AI is optional and loopback-only.
 
 ## Implemented Stages
 
@@ -22,7 +22,7 @@ Stage G: SQLite FTS5 search, filters, review queue, correction storage, and feed
 
 Stage H: FastAPI, token authentication, documents/search/review/status/revert endpoints, and SSE events endpoint.
 
-Stage I: Flutter Windows desktop app with local-folder setup, rendered document previews, document/review workflows, and a physical scanner workflow with an optional scanner-site location tag.
+Stage I: Flutter Windows desktop app for local-folder setup, local document/review workflows, rendered previews, and physical scanner workflows with an optional scanner-site location tag. It does not expose Drive or email connections.
 
 The DocVault launcher icon is shared across the Flutter UI and Windows, Android, and iOS app assets. Regenerate platform icon files with `scripts\generate_app_icon.ps1`.
 
@@ -32,13 +32,11 @@ Stage K: upload size and batch limits, constant-time API token comparison, loopb
 
 Stage L: synthetic classifier evaluation (`python scripts\evaluate_synthetic.py`), local labeled-CSV ablation/error-rate evaluation (`python scripts\evaluate_dataset.py`), and regression tests that do not scan approved user folders.
 
-Stage M: optional Google Drive source approval and polling sync. Drive files are downloaded locally, then processed by the same OCR, classification, review, search, and export pipeline as local files.
+Stage M: optional Google Drive source approval and polling sync managed from the Chrome extension while using Google Drive. Drive files are downloaded locally, then processed by the same OCR, classification, review, search, and export pipeline as local files.
 
-Stage N: opt-in Google Drive rename/move write-back, IMAP attachment intake, TLS-protected SMTP sending, explicit automatic email rules, Windows reminder notifications, weekly digests, and DPAPI-protected credentials.
+Stage N: opt-in Google Drive rename/move write-back, IMAP attachment intake, TLS-protected SMTP sending, explicit automatic email rules, Windows reminder notifications, weekly digests, and DPAPI-protected credentials. Drive and email connection setup is provided in the Chrome extension, not the Flutter app.
 
 Stage O: correction-driven keyword learning, Aadhaar-masked text and previews with audited reveal, DPAPI-encrypted local database and managed files, dry-run organization previews, and PDF/image merge-to-PDF.
-
-Stage P: Chrome Manifest V3 Web Clipper that explicitly captures the current page's readable text and uploads a `.txt` document to the loopback DocVault API.
 
 ## Phase 5–11 Coverage
 
@@ -67,7 +65,7 @@ Edit `.env` and set a local token:
 DOCVAULT_API_TOKEN=change-me-local-token
 ```
 
-The development token is accepted only for loopback use. Before setting `DOCVAULT_HOST` to a non-loopback address, set a unique high-entropy `DOCVAULT_API_TOKEN` of at least 32 characters. `DOCVAULT_MAX_UPLOAD_BYTES` adjusts the per-file limit (default 50 MiB); multi-file imports are capped at 25 files and 100 MiB. Both the Flutter and Drive assistants search locally indexed documents and answer from their matching excerpts by default; this works without installing a model and sends no document content to an external service. For generated natural-language responses, optionally enable `DOCVAULT_LOCAL_ASSISTANT_ENABLED=true` and `DOCVAULT_LOCAL_GENERATION_ENABLED=true` and run the configured loopback-only Ollama model. Restart DocVault after changing `.env`.
+The development token is accepted only for loopback use. Before setting `DOCVAULT_HOST` to a non-loopback address, set a unique high-entropy `DOCVAULT_API_TOKEN` of at least 32 characters. `DOCVAULT_MAX_UPLOAD_BYTES` adjusts the per-file limit (default 50 MiB); multi-file imports are capped at 25 files and 100 MiB. The Flutter assistant searches local documents only; the Google Drive extension assistant searches Drive-linked files indexed on this computer. Both answer from matching excerpts by default, without installing a model or sending document content to an external service. For generated natural-language responses, optionally enable `DOCVAULT_LOCAL_ASSISTANT_ENABLED=true` and `DOCVAULT_LOCAL_GENERATION_ENABLED=true` and run the configured loopback-only Ollama model. Restart DocVault after changing `.env`.
 
 PaddleOCR is large and may download OCR models on first use. If PaddleOCR cannot initialize, scanned documents use the Tesseract fallback, which now selects from language packs actually installed in Tesseract. The `pytesseract` Python wrapper is installed by `requirements.txt`, but the Tesseract executable and language data must also be installed; set `TESSERACT_CMD` to the executable's full path if it is not found automatically. Install `hin.traineddata` in Tesseract's `tessdata` directory to OCR Hindi text. Without a usable OCR engine/language pack, scanned documents have little classification evidence and will correctly be sent to review as RED. Digital PDFs and simulation sidecar text files can still be processed without an OCR engine.
 
@@ -91,8 +89,8 @@ pip install -r requirements.txt
 config\google_credentials.json
 ```
 
-4. Start DocVault and open **Watched folders > Google Drive > Connect Drive**. Complete sign-in with the Google account that can access the target folder and approve the requested Drive file access. This app requests full Drive file scope for the optional write-back feature; disabling write-back does not narrow the OAuth scope already granted. Disconnect/revoke access in your Google Account if you want to remove DocVault's authorization.
-5. Paste a Google Drive folder URL or folder ID and click **Add Drive Folder**. Choose **Approve & auto-organize** to turn on Drive write-back for that source, or **Import only** to keep it read-only. Newly added sources include subfolders by default; use the **Subfolders** switch to change that. Click **Sync** to start an immediate pass; the running agent checks enabled folders every two minutes.
+4. Start DocVault, open the Chrome extension while on Google Drive, and choose **Connect Google account**. Sign in with the account that can access the target folder and approve Google's Drive access request. This app requests full Drive file scope for optional write-back; disabling write-back does not narrow the OAuth scope already granted. Revoke access in your Google Account to disconnect DocVault.
+5. In the extension, choose the Drive folder and add it as a read-only source, or separately approve rename/move access to organize files. Subfolders are included by default. Choose **Sync now** to start immediately; the running agent checks enabled folders every two minutes.
 
 The URL can be copied from the Drive folder, for example `https://drive.google.com/drive/folders/FOLDER_ID`. The authenticated account must have access to that folder. In auto-organize mode, GREEN/processed files are renamed and moved into category subfolders in Drive. Low-confidence files stay in their current Drive location until a user reviews and approves/corrects them. Local processing copies are deleted only after a successful Drive move; sync failures retain the copy for retry/recovery. The searchable OCR index remains encrypted locally. New category folders created by DocVault are marked and skipped during recursive imports. Duplicate detection compares the downloaded file's SHA-256 with indexed documents, so the filename does not matter. Use **View file results** on the source card to see each synced filename and, for duplicates, the matching library filename. This guarantees detection for byte-identical files; files that only look alike but have different bytes (for example, re-exported PDFs with different metadata) are not treated as exact duplicates.
 
@@ -105,11 +103,12 @@ The unpacked Chrome extension is a control panel for DocVault's Google Drive int
 1. Configure Google OAuth for DocVault as described in [Google Drive setup](#optional-google-drive-setup). Start the app with `python run.py`.
 2. Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select the repository's `chrome_extension` folder.
 3. Open the extension and enter the local API address and `DOCVAULT_API_TOKEN` from `.env`; choose **Save connection**.
-4. Choose **Connect Google Drive** and complete Google's consent flow in the browser.
+4. Choose **Connect Google account** and complete Google's consent flow in the browser. Drive import is read-only unless you separately approve organizing a folder.
 5. Open the target Google Drive folder. In the extension, verify its folder URL, choose whether to include subfolders, and click **Approve & organize this folder**. The extension requires a separate checked consent before enabling rename/move write-back. **Add as read-only source** imports and classifies without changing Drive files.
 6. Choose **Sync now** to process existing files. New files are found by the backend's periodic sync while DocVault is running. Refresh the extension to see current sync progress, classifications, and exact duplicates with their matching library filenames.
 7. For documents that need human review, the Drive-page dialog shows a privacy-masked, scrollable preview, filename, and category. Select **Other — add a category** to create and save a custom category, then confirm **Save & organize**; cancel leaves the document pending. With write-back approved, category folders are created directly under the selected source folder and files are moved there, including files found in subfolders. High-confidence files follow the classifier's category automatically; low-confidence documents wait for review.
-8. To customize future Drive runs, open the extension popup's **Drive naming and vocabulary** section, select a document type, edit its filename template, and add classifier keywords one per line. Template fields are validated against that type's extracted fields, with `PAN_{number}` and `MarkSheet_{student_name}_{exam}_{year}` aliases supported. The Drive-page **Search** view filters indexed Drive files by text, type, tag, date, measured size, and file extension; tags are editable, and selected results can be emailed, merged into a PDF, downloaded, or sent to the default printer with an authentication mark.
+8. The Drive-page **Search** view filters indexed Drive files by text, type, tag, date, measured size, and file extension; tags are editable, and selected results can be emailed, merged into a PDF, downloaded, or sent to the default printer with an authentication mark.
+9. To connect email, open **More options → Email settings** in the extension popup. Enter your email address and app password, then choose **Save email connection**. Inbox import is optional.
 
 The income-certificate classifier includes Marathi terms such as “उत्पन्न दाखला” and their transliterations such as “utpanna dakhala,” weighted to recognize the document even when OCR also finds an Aadhaar number printed on it. Add further OCR vocabulary in `config/doc_types.yaml` if your scans use other spellings or language variants.
 
@@ -117,7 +116,7 @@ When a Google Drive folder is open, the extension displays a status panel on the
 
 For a multifunction printer, configure its built-in **scan-to-Google-Drive** destination to a registered DocVault source folder, then enable periodic sync in DocVault. This makes scans enter the same Drive OCR, classification, physical-size evidence, naming, review, and filing pipeline. DocVault's UI and classifier run on the paired computer, not inside the MFP firmware; an embedded MFP application requires the specific manufacturer's model and SDK. Standalone WIA scanning on Windows uses the scanner's reported DPI; Drive-imported PDF scans use the PDF page's physical dimensions, while imported raster images use embedded DPI metadata when available.
 
-The extension calls only the configured loopback DocVault API; the backend permits CORS only for Chrome extension origins and continues to require the API token. Drive operations depend on the app/backend running. Exact duplicate detection is byte-based, so re-exported files with different bytes are not guaranteed to match. The optional **Clip a web page instead** section preserves the previous web-page-to-TXT capture workflow.
+The extension calls only the configured loopback DocVault API; the backend permits CORS only for Chrome extension origins and continues to require the API token. Drive operations depend on the app/backend running. Exact duplicate detection is byte-based, so re-exported files with different bytes are not guaranteed to match.
 
 ## Run
 
@@ -127,13 +126,28 @@ Initialize the database:
 python scripts\init_db.py
 ```
 
-Start the full development app with one command. The launcher requires Python 3.12, prefers a matching project virtual environment, and uses `py -3.12` when the active interpreter is older:
+Start DocVault in the mode you need. The launcher requires Python 3.12, prefers a matching project virtual environment, and uses `py -3.12` when the active interpreter is older:
 
 ```powershell
-python run.py
+python run.py --mode both
 ```
 
-This checks the Python environment, starts the backend, waits for health, and opens the Flutter Windows app.
+`both` is the default and preserves the existing behavior: it starts the backend and opens the Flutter Windows app, with Drive sync enabled when Drive sources are connected.
+
+To use only the local Flutter app and local-folder processing, without automatic Drive sync or email background services:
+
+```powershell
+python run.py --mode local
+```
+
+To use Google Drive from the Chrome extension without opening Flutter or watching local folders:
+
+```powershell
+python run.py --mode drive
+```
+
+In `drive` mode, keep the terminal open while using the extension; press Ctrl+C to stop the backend. The backend is required for Drive authentication, downloading, classification, and the dashboard. Stop any already-running DocVault backend before starting a non-default mode so the requested mode is applied.
+
 If Flutter is not on `PATH`, the launcher checks `C:\src\flutter` and `FLUTTER_ROOT`; set `DOCVAULT_FLUTTER` to the full `flutter.bat` path to override discovery.
 
 You can still start the old temporary desktop app if needed:
@@ -146,10 +160,10 @@ Use **Add Folder** to approve a local folder for DocVault. Then click **Start Ag
 
 The desktop app shows OCR readiness, approved folders, processed documents, review items, selected document details, and actions such as open, approve, print, export, and reprocess.
 
-You can still start the watcher, worker, and API without the desktop window:
+You can start the backend without opening the desktop app. By default this keeps both local and Drive services enabled; add `--mode local` or `--mode drive` to select a single mode:
 
 ```powershell
-python main.py
+python main.py --mode both
 ```
 
 Default API: `http://127.0.0.1:8000`
@@ -173,7 +187,7 @@ Supported extensions: `.pdf`, `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`, `.docx`,
 
 DocVault waits for a stable file, hashes it, skips duplicates, queues a job, preprocesses, OCRs/extracts text, classifies, extracts fields, validates, decides GREEN/YELLOW/RED, generates tags/name/folder, moves the file safely, writes audit records, and refreshes FTS search. Exact duplicate detection is based on file content, not filename; a local folder scan also checks already queued or processing hashes so same-content files with different names in one scan are not both imported. Size evidence contributes directly to classification scores when reliable DPI is available. WIA scans retain scanner-reported horizontal/vertical DPI in image metadata and return pixel dimensions in the scan response.
 
-The Flutter **Scan** action lets the user choose 200, 300, or 600 DPI, then opens the Windows WIA device selector and acquires one page. DocVault measures the scan using the scanner-reported DPI, classifies it, and automatically names and files it; the completion view shows the detected type, confidence, measured size, and review status. Low-confidence scans appear in **Needs review**. From a document, users can correct its filename/type, edit its many-to-many tags, email it, merge it with other visible results, or print it with an authentication mark. The document list searches OCR and metadata and filters by source, tag, date, measured size, and file type. **More > Naming & vocabulary** edits per-type filename templates and custom classifier keywords used on future local and Drive processing.
+The Flutter **Scan** action lets the user choose 200, 300, or 600 DPI, then opens the Windows WIA device selector and acquires one page. DocVault measures the scan using the scanner-reported DPI, classifies it, and automatically names and files it; the completion view shows the detected type, confidence, measured size, and review status. Low-confidence local scans appear in **Needs review**. From a local document, users can correct its filename/type, edit its many-to-many tags, merge it with other visible results, or print it with an authentication mark. The Flutter document list, search, assistant, review, and exports are scoped to local documents. **More > Naming & vocabulary** edits per-type filename templates and custom classifier keywords for local processing.
 
 To use a network multifunction printer, configure its **Scan to Folder (SMB)** destination to a shared folder on the Windows computer, then choose **Folders > Connect MFP** and approve that folder in DocVault. The device sends scan files to the computer; DocVault watches and processes them locally. Network-share setup varies by MFP manufacturer. Physical WIA scanning requires an installed WIA-compatible scanner and is available on Windows only.
 
@@ -225,7 +239,7 @@ The report compares rules-only, rules-plus-size, and all-features classification
 
 The default local database, managed documents, Google OAuth data, and email credentials are protected with Windows DPAPI for the current Windows user. On startup, existing managed document files are migrated to the protected format; legacy settings and OAuth files are migrated when read. Moving the encrypted database/files to another Windows account or losing the Windows user profile makes them unrecoverable; there is no recovery key or key escrow. Files outside DocVault-managed storage remain under their existing filesystem protection. Preview, print, upload, and export operations may create temporary or user-requested plaintext copies; download/ZIP/PDF exports are intentionally readable outputs. The OS manages swap/pagefile behavior, and power loss can leave temporary files until cleanup.
 
-Configure SMTP and optional IMAP under **Settings → Email delivery and intake**. SMTP requires STARTTLS or implicit TLS on port 465. IMAP checks unread mail periodically and accepts supported PDF, image, DOCX, HTML, and TXT attachments within configured processing limits. Automatic email rules are created explicitly by the user; each matching processed/approved document is queued for delivery. The runtime must remain running for polling, outgoing-rule delivery, OS reminder notifications, and the weekly digest.
+Configure SMTP and optional IMAP in the Google Drive extension popup's **Email connection** section. SMTP requires STARTTLS or implicit TLS on port 465. IMAP checks unread mail periodically and accepts supported PDF, image, DOCX, HTML, and TXT attachments within configured processing limits. Automatic email rules are created explicitly by the user; each matching processed/approved document is queued for delivery. The runtime must remain running for polling, outgoing-rule delivery, OS reminder notifications, and the weekly digest.
 
 Drive auto-organization requires full Drive-file OAuth access and explicit per-folder approval. It renames and moves supported items into category folders and deletes the encrypted local document copies only after successful write-back. The local searchable OCR/index database remains encrypted with Windows DPAPI. Import-only sources do not modify Drive and do not delete the working copy. Preview, print, download, merge, and archive operations for auto-organized Drive files fetch the current file from Drive as a temporary local copy and clean it up after the operation; user-requested downloads/exports are intentionally readable outputs.
 

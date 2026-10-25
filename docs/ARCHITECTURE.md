@@ -2,8 +2,8 @@
 
 ```mermaid
 flowchart LR
-    UI["Flutter Windows desktop app"] -->|Authenticated local REST API| API["FastAPI API"]
-    EXT["Chrome Web Clipper"] -->|User-triggered page text upload to loopback| API
+    UI["Flutter Windows desktop app (local files/folders only)"] -->|Authenticated local REST API; local-only document queries| API["FastAPI API"]
+    EXT["Chrome extension (Drive organizer, email setup)"] -->|User-triggered actions to loopback| API
     TRAY["Windows tray app / status UI"] -->|Status, reminders, actions| API
     API --> WIA["Windows WIA scanner"]
     WIA --> INTAKE["Scan image + actual DPI"]
@@ -36,4 +36,4 @@ flowchart LR
     DRYRUN["Approved-folder dry run"] -->|Read-only classification preview| CLASSIFY
 ```
 
-The Chrome Manifest V3 Web Clipper is an optional user-triggered client: it captures readable text, title, and URL from the active page and uploads them as a text document to the loopback API. It does not scrape in the background or contact remote services, and it is separate from the Google Drive connector. Approved Drive folders are polled every two minutes. When auto-organization is explicitly enabled, supported files are processed from encrypted local working copies, moved/renamed in Drive after successful classification or review, and the local document copy is then removed. OCR text, fields, tags, and audit/index metadata remain in the DPAPI-encrypted local database. The Flutter Windows desktop app and Windows tray/status companion provide the other client surfaces. The scanner communicates with a WIA-compatible device on Windows. DPAPI binds protected data to the current Windows user; there is no recovery key. Temporary plaintext copies may exist during processing, preview, print, and user-requested exports.
+The Chrome Manifest V3 extension is the only client for Google Drive and email connection settings. Drive files are read-only unless the user explicitly enables auto-organization. The Flutter Windows desktop app is limited to local files and approved local folders; its document, review, search, assistant, and export requests exclude Drive-linked records and Drive working copies while processing is in progress. Approved Drive folders are polled every two minutes; unchanged processed files are skipped, while new or changed files are processed. When auto-organization is explicitly enabled, supported files are processed from encrypted local working copies, moved/renamed in Drive after successful classification or review, and the local document copy is then removed. OCR text, fields, tags, and audit/index metadata remain in the DPAPI-encrypted local database. The Windows tray/status companion provides the other local client surface. The scanner communicates with a WIA-compatible device on Windows. DPAPI binds protected data to the current Windows user; there is no recovery key. Temporary plaintext copies may exist during processing, preview, print, and user-requested exports.

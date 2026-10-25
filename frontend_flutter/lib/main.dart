@@ -225,7 +225,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final baseUrlController =
       TextEditingController(text: 'http://127.0.0.1:8000');
-  final tokenController = TextEditingController(text: 'change-me-local-token');
+  final tokenController = TextEditingController(text: 'dev-local-token');
   final searchController = TextEditingController(text: '');
   final namingTemplateController = TextEditingController();
   final keywordsController = TextEditingController();
@@ -247,6 +247,7 @@ class _HomeScreenState extends State<HomeScreen> {
   List<dynamic> searchResults = [];
   bool searchApplied = false;
   List<dynamic> documentSettings = [];
+  bool showFilters = false;
   String searchTag = '';
   String searchSize = '';
   String searchFileType = '';
@@ -975,10 +976,570 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> printSelected() async {
     final id = selectedDocumentId;
     if (id == null) return;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Print authenticated document'),
+        content: const Text(
+          'DocVault adds a tamper-evident authentication mark and QR code with a cryptographic signature so any printed copy can be verified later.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.download_rounded),
+            label: const Text('Save authenticated PDF'),
+            onPressed: () => Navigator.pop(context, 'save'),
+          ),
+          FilledButton.icon(
+            icon: const Icon(Icons.print_rounded),
+            label: const Text('Send to printer'),
+            onPressed: () => Navigator.pop(context, 'print'),
+          ),
+        ],
+      ),
+    );
+    if (choice == null) return;
+    if (choice == 'save') {
+      final docName =
+          selectedDocument?['current_filename']?.toString() ?? 'document';
+      final base = docName.contains('.')
+          ? docName.substring(0, docName.lastIndexOf('.'))
+          : docName;
+      final destination = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save authenticated print copy',
+        fileName: '${base}_authenticated.pdf',
+      );
+      if (destination == null) return;
+      await runTask(() async {
+        final bytes =
+            await api.postBytes('/api/documents/$id/print?download=true', {});
+        await File(destination).writeAsBytes(bytes, flush: true);
+        setMessage('Authenticated PDF with security mark saved.');
+      }, progressMessage: 'Generating authenticated print copy…');
+    } else {
+      await runTask(() async {
+        await api.postJson('/api/documents/$id/print', {});
+        setMessage('Authenticated print copy sent to the default printer.');
+      }, progressMessage: 'Sending to printer…');
+    }
+  }
+
+  Future<void> _verifyPrintedCopy() async {
+    final picked = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Select printed copy scan or photo to verify',
+      type: FileType.custom,
+      allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg'],
+    );
+    if (picked == null ||
+        picked.files.isEmpty ||
+        picked.files.first.path == null) {
+      return;
+    }
+    final filePath = picked.files.first.path!;
     await runTask(() async {
-      await api.postJson('/api/documents/$id/print', {});
-      setMessage('Authenticated print copy sent to the default printer.');
-    });
+      final request = http.MultipartRequest(
+          'POST', api.uri('/api/documents/verify-printed-copy'));
+      request.headers.addAll(api.headers);
+      request.files.add(await http.MultipartFile.fromPath('file', filePath));
+      final streamed = await request.send();
+      final res = await http.Response.fromStream(streamed);
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      if (!mounted) return;
+      final isVerified = data['verified'] == true;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          icon: Icon(
+            isVerified ? Icons.verified_rounded : Icons.warning_amber_rounded,
+            color:
+                isVerified ? const Color(0xFF10B981) : const Color(0xFFEF4444),
+            size: 44,
+          ),
+          title: Text(isVerified ? 'Document Verified' : 'Verification Alert'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                isVerified
+                    ? 'This physical print is authentic and matches the original vault document.'
+                    : 'The printed copy could not be verified or has been altered.',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: isVerified
+                      ? const Color(0xFFF0FDF4)
+                      : const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: isVerified
+                        ? const Color(0xFFBBF7D0)
+                        : const Color(0xFFFECACA),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (data['document_id'] != null)
+                      Text('Vault Document ID: #${data["document_id"]}'),
+                    if (data['filename'] != null)
+                      Text('Original file: ${data["filename"]}'),
+                    if (data['printed_at'] != null)
+                      Text('Printed at: ${data["printed_at"]}'),
+                    if (data['size_class'] != null)
+                      Text('Physical format: ${data["size_class"]}'),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Details: ${data["reason"] ?? data["status"]}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: isVerified
+                            ? const Color(0xFF166534)
+                            : const Color(0xFF991B1B),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      );
+    }, progressMessage: 'Verifying printed copy authentication mark…');
+  }
+
+  Future<void> _showPurposeShareDialog(int docId, String defaultName) async {
+    final purposeController = TextEditingController(text: 'Bank KYC');
+    final confirmed = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Share with Purpose Watermark'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'DocVault masks your sensitive ID numbers (such as Aadhaar) except the last four digits, and stamps a permanent purpose watermark across the document so it cannot be misused.',
+              style: TextStyle(fontSize: 13, color: Color(0xFF475569)),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: purposeController,
+              decoration: const InputDecoration(
+                labelText: 'Purpose of sharing',
+                hintText: 'e.g., HDFC Home Loan, Rental Agreement',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              children: [
+                'Bank KYC',
+                'Home Loan',
+                'Rental Agreement',
+                'College Admission'
+              ].map((p) {
+                return ActionChip(
+                  label: Text(p, style: const TextStyle(fontSize: 11)),
+                  onPressed: () => purposeController.text = p,
+                );
+              }).toList(),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            icon: const Icon(Icons.share_rounded, size: 16),
+            label: const Text('Create masked PDF'),
+            onPressed: () {
+              final p = purposeController.text.trim();
+              if (p.isNotEmpty) Navigator.pop(ctx, p);
+            },
+          ),
+        ],
+      ),
+    );
+    if (confirmed == null || confirmed.isEmpty) return;
+
+    final base = defaultName.contains('.')
+        ? defaultName.substring(0, defaultName.lastIndexOf('.'))
+        : defaultName;
+    final destination = await FilePicker.platform.saveFile(
+      dialogTitle: 'Save purpose-stamped document',
+      fileName: '${base}_${confirmed.replaceAll(" ", "_")}_shared.pdf',
+    );
+    if (destination == null) return;
+
+    await runTask(() async {
+      final bytes = await api.postBytes(
+          '/api/documents/$docId/purpose-share', {'purpose': confirmed});
+      await File(destination).writeAsBytes(bytes, flush: true);
+      setMessage('Purpose-stamped copy saved with sensitive data masked.');
+    }, progressMessage: 'Applying purpose watermark and masking…');
+  }
+
+  Future<void> _showConsistencyAuditDialog() async {
+    await runTask(() async {
+      final data = await api.getJson('/api/insights/consistency');
+      if (!mounted) return;
+      final docsCount = data['audited_documents'] as int? ?? 0;
+      final discrepancies = data['discrepancies'] as List<dynamic>? ?? [];
+      final matches = data['matches'] as List<dynamic>? ?? [];
+
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.fact_check_outlined, color: Color(0xFF2C8178)),
+              SizedBox(width: 8),
+              Text('Identity Consistency Audit'),
+            ],
+          ),
+          content: SizedBox(
+            width: 580,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Checked $docsCount identity documents for name and birthdate mismatches.',
+                    style:
+                        const TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+                  ),
+                  const SizedBox(height: 14),
+                  if (discrepancies.isEmpty)
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF0FDF4),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFBBF7D0)),
+                      ),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.check_circle_rounded,
+                              color: Color(0xFF16A34A)),
+                          SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'All names and dates of birth match consistently across your vault documents!',
+                              style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF166534)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else ...[
+                    Text(
+                      '${discrepancies.length} discrepancy / variation(s) detected:',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 8),
+                    ...discrepancies.map((d) {
+                      final item = d as Map<String, dynamic>;
+                      final isHigh = item['severity'] == 'high';
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        color: isHigh
+                            ? const Color(0xFFFEF2F2)
+                            : const Color(0xFFFFFBEB),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          side: BorderSide(
+                            color: isHigh
+                                ? const Color(0xFFFECACA)
+                                : const Color(0xFFFDE68A),
+                          ),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(
+                                    isHigh
+                                        ? Icons.error_outline
+                                        : Icons.info_outline,
+                                    size: 18,
+                                    color: isHigh
+                                        ? const Color(0xFFDC2626)
+                                        : const Color(0xFFD97706),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      item['field']?.toString() ??
+                                          'Field discrepancy',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 13,
+                                        color: isHigh
+                                            ? const Color(0xFF991B1B)
+                                            : const Color(0xFF92400E),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                item['details']?.toString() ?? '',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              if (item['recommendation'] != null) ...[
+                                const SizedBox(height: 6),
+                                Container(
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withValues(alpha: 0.6),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    'Advice: ${item["recommendation"]}',
+                                    style: const TextStyle(
+                                        fontSize: 11,
+                                        fontStyle: FontStyle.italic),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                  if (matches.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      'Verified matching fields (${matches.length}):',
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w700, fontSize: 13),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: matches.map((m) {
+                        final item = m as Map<String, dynamic>;
+                        return Chip(
+                          visualDensity: VisualDensity.compact,
+                          avatar: const Icon(Icons.check,
+                              size: 14, color: Color(0xFF16A34A)),
+                          label: Text(
+                              '${item["field"]}: ${item["value"]}',
+                              style: const TextStyle(fontSize: 11)),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+    }, progressMessage: 'Auditing cross-document consistency…');
+  }
+
+  Future<void> _showApplicationBundlesDialog() async {
+    await runTask(() async {
+      final data = await api.getJson('/api/bundles/checklists');
+      if (!mounted) return;
+      final lists = data['checklists'] as List<dynamic>? ?? [];
+
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: const Row(
+                children: [
+                  Icon(Icons.collections_bookmark_outlined,
+                      color: Color(0xFF2C8178)),
+                  SizedBox(width: 8),
+                  Text('Application Checklists & Bundles'),
+                ],
+              ),
+              content: SizedBox(
+                width: 620,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Assemble complete document bundles for official Indian applications with an automatic cover manifest.',
+                        style:
+                            TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+                      ),
+                      const SizedBox(height: 16),
+                      ...lists.map((c) {
+                        final item = c as Map<String, dynamic>;
+                        final cid = item['id']?.toString() ?? '';
+                        final title = item['title']?.toString() ?? '';
+                        final desc = item['description']?.toString() ?? '';
+                        final pct = (item['readiness_percentage'] as num?)
+                                ?.toInt() ??
+                            0;
+                        final satisfied =
+                            item['satisfied_count'] as int? ?? 0;
+                        final total = item['total_slots'] as int? ?? 0;
+                        final isComplete = pct == 100;
+
+                        return Card(
+                          margin: const EdgeInsets.only(bottom: 12),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            side: const BorderSide(color: Color(0xFFE2E8F0)),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            title,
+                                            style: const TextStyle(
+                                                fontWeight: FontWeight.w700,
+                                                fontSize: 15),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(desc,
+                                              style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: Color(0xFF64748B))),
+                                        ],
+                                      ),
+                                    ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 10, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: isComplete
+                                            ? const Color(0xFFDCFCE7)
+                                            : const Color(0xFFEFF6FF),
+                                        borderRadius:
+                                            BorderRadius.circular(10),
+                                      ),
+                                      child: Text(
+                                        '$pct% Ready ($satisfied/$total)',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 12,
+                                          color: isComplete
+                                              ? const Color(0xFF166534)
+                                              : const Color(0xFF1D4ED8),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: LinearProgressIndicator(
+                                    value: pct / 100.0,
+                                    minHeight: 6,
+                                    backgroundColor: const Color(0xFFE2E8F0),
+                                    valueColor: AlwaysStoppedAnimation<Color>(
+                                      isComplete
+                                          ? const Color(0xFF10B981)
+                                          : const Color(0xFF2563EB),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Align(
+                                  alignment: Alignment.centerRight,
+                                  child: FilledButton.icon(
+                                    icon: const Icon(
+                                        Icons.picture_as_pdf_rounded,
+                                        size: 16),
+                                    label: const Text('Export Bundle PDF'),
+                                    onPressed: satisfied == 0
+                                        ? null
+                                        : () async {
+                                            Navigator.pop(ctx);
+                                            final destination =
+                                                await FilePicker.platform
+                                                    .saveFile(
+                                              dialogTitle:
+                                                  'Save Application Bundle PDF',
+                                              fileName: '${cid}_bundle.pdf',
+                                            );
+                                            if (destination == null) return;
+                                            await runTask(() async {
+                                              final bytes = await api.postBytes(
+                                                  '/api/bundles/$cid/export',
+                                                  {});
+                                              await File(destination)
+                                                  .writeAsBytes(bytes,
+                                                      flush: true);
+                                              setMessage(
+                                                  'Application bundle with cover manifest exported.');
+                                            },
+                                                progressMessage:
+                                                    'Generating merged application bundle PDF…');
+                                          },
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    }, progressMessage: 'Loading application checklists…');
   }
 
   Future<void> scanDocument() async {
@@ -2590,10 +3151,10 @@ class _HomeScreenState extends State<HomeScreen> {
                       const SizedBox(height: 8),
                       _navigationItem('Home', Icons.home_outlined, 0),
                       _navigationItem(
-                          'My documents', Icons.description_outlined, 1),
+                          'Documents', Icons.description_outlined, 1),
                       _navigationItem(
-                          'Needs review', Icons.fact_check_outlined, 4),
-                      _navigationItem('Folders', Icons.folder_open_outlined, 3),
+                          'Review', Icons.fact_check_outlined, 4),
+                      _navigationItem('Search', Icons.search_rounded, 5),
                       _navigationItem('More', Icons.grid_view_rounded, 9),
                       const Spacer(),
                       Padding(
@@ -2891,16 +3452,18 @@ class _HomeScreenState extends State<HomeScreen> {
             selectedIndex = 1;
           }),
         ),
-        const SizedBox(width: 12),
-        _processingStatusCard(
-          title: 'Google Drive',
-          detail: driveDetail,
-          statusLabel: driveStatus,
-          icon: Icons.cloud_outlined,
-          color: const Color(0xFF2563EB),
-          currentFile: driveCurrentFile,
-          onTap: () => setState(() => selectedIndex = 3),
-        ),
+        if (connectedDriveFolders > 0) ...[
+          const SizedBox(width: 12),
+          _processingStatusCard(
+            title: 'Google Drive',
+            detail: driveDetail,
+            statusLabel: driveStatus,
+            icon: Icons.cloud_outlined,
+            color: const Color(0xFF2563EB),
+            currentFile: driveCurrentFile,
+            onTap: () => setState(() => selectedIndex = 3),
+          ),
+        ],
       ],
     );
   }
@@ -3069,64 +3632,67 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget morePage() {
-    final tools = [
-      (
-        'Categories',
-        'See how your documents are grouped',
-        Icons.category_outlined,
-        2
-      ),
-      (
-        'Expiry & reminders',
-        'Check expiry dates and upcoming reminders',
-        Icons.event_available_outlined,
-        6
-      ),
-      ('Activity', 'See what DocVault has done', Icons.history_rounded, 7),
-      (
-        'Settings',
-        'Connections, privacy and email options',
-        Icons.settings_outlined,
-        8
-      ),
-      (
-        'Naming & vocabulary',
-        'Customize automatic filenames and recognition keywords',
-        Icons.drive_file_rename_outline_rounded,
-        11
-      ),
-    ];
     return Align(
       alignment: Alignment.topLeft,
       child: SizedBox(
         width: 760,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        child: ListView(
           children: [
             const Text(
-              'More ways to manage your documents',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 18),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: OutlinedButton.icon(
-                onPressed: loading ? null : exportMetadata,
-                icon: const Icon(Icons.download_outlined),
-                label: const Text('Export document list'),
-              ),
+              'Folders and reminders',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 12),
-            Expanded(
-              child: GridView.count(
-                crossAxisCount: 2,
-                crossAxisSpacing: 14,
-                mainAxisSpacing: 14,
-                childAspectRatio: 2.25,
-                children: [
-                  for (final (title, description, icon, page) in tools)
-                    _toolCard(title, description, icon, page),
-                ],
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.folder_open_outlined),
+                title: const Text('Watched folders'),
+                subtitle:
+                    const Text('Choose which local folders DocVault checks'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => setState(() => selectedIndex = 3),
+              ),
+            ),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.event_available_outlined),
+                title: const Text('Expiry & reminders'),
+                subtitle: const Text('See documents that may need attention'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => setState(() => selectedIndex = 6),
+              ),
+            ),
+            const SizedBox(height: 20),
+            const Text(
+              'Security & Application Tools',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 12),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.qr_code_scanner_rounded, color: Color(0xFF2C8178)),
+                title: const Text('Verify a printed copy'),
+                subtitle: const Text('Scan or upload a photo of a printed page to verify its physical security mark'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _verifyPrintedCopy,
+              ),
+            ),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.fact_check_outlined, color: Color(0xFF2C8178)),
+                title: const Text('Identity consistency audit'),
+                subtitle: const Text('Check for spelling variations and birthdate mismatches across all documents'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _showConsistencyAuditDialog,
+              ),
+            ),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.collections_bookmark_outlined, color: Color(0xFF2C8178)),
+                title: const Text('Application checklists & bundles'),
+                subtitle: const Text('Track readiness and export single-click PDF packages for Passport, Loan & KYC'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _showApplicationBundlesDialog,
               ),
             ),
           ],
@@ -3388,115 +3954,124 @@ class _HomeScreenState extends State<HomeScreen> {
         const SizedBox(height: 14),
         Row(
           children: [
-            SegmentedButton<String>(
-              segments: const [
-                ButtonSegment(value: 'all', label: Text('All')),
-                ButtonSegment(
-                    value: 'local',
-                    label: Text('On this device'),
-                    icon: Icon(Icons.computer_outlined)),
-                ButtonSegment(
-                    value: 'drive',
-                    label: Text('Google Drive'),
-                    icon: Icon(Icons.cloud_outlined)),
-              ],
-              selected: {documentSourceFilter},
-              showSelectedIcon: false,
-              onSelectionChanged: (selection) {
-                setState(() => documentSourceFilter = selection.first);
-              },
+            if (driveSources.isNotEmpty)
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'all', label: Text('All')),
+                  ButtonSegment(
+                      value: 'local',
+                      label: Text('On this device'),
+                      icon: Icon(Icons.computer_outlined)),
+                  ButtonSegment(
+                      value: 'drive',
+                      label: Text('Google Drive'),
+                      icon: Icon(Icons.cloud_outlined)),
+                ],
+                selected: {documentSourceFilter},
+                showSelectedIcon: false,
+                onSelectionChanged: (selection) {
+                  setState(() => documentSourceFilter = selection.first);
+                },
+              ),
+            if (driveSources.isNotEmpty) const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: () => setState(() => showFilters = !showFilters),
+              icon: Icon(showFilters ? Icons.close_rounded : Icons.tune_rounded, size: 16),
+              label: const Text('Filters'),
             ),
             const Spacer(),
             Text('${visibleDocuments.length} documents',
                 style: TextStyle(fontSize: 12, color: Colors.grey[600])),
           ],
         ),
-        const SizedBox(height: 10),
-        Wrap(
-          spacing: 10,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            SizedBox(
-              width: 180,
-              child: DropdownButtonFormField<String>(
-                initialValue: searchTag,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Tag',
-                  isDense: true,
+        if (showFilters) ...[
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(
+                width: 180,
+                child: DropdownButtonFormField<String>(
+                  initialValue: searchTag,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Tag',
+                    isDense: true,
+                  ),
+                  items: [
+                    const DropdownMenuItem(value: '', child: Text('Any tag')),
+                    ...availableTags.map((tag) => DropdownMenuItem(
+                          value: tag,
+                          child: Text(tag,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                        )),
+                  ],
+                  onChanged: (value) => setState(() => searchTag = value ?? ''),
                 ),
-                items: [
-                  const DropdownMenuItem(value: '', child: Text('Any tag')),
-                  ...availableTags.map((tag) => DropdownMenuItem(
-                        value: tag,
-                        child: Text(tag,
-                            maxLines: 1, overflow: TextOverflow.ellipsis),
-                      )),
-                ],
-                onChanged: (value) => setState(() => searchTag = value ?? ''),
               ),
-            ),
-            SizedBox(
-              width: 165,
-              child: DropdownButtonFormField<String>(
-                initialValue: searchSize,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Physical size',
-                  isDense: true,
+              SizedBox(
+                width: 165,
+                child: DropdownButtonFormField<String>(
+                  initialValue: searchSize,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Physical size',
+                    isDense: true,
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: '', child: Text('Any size')),
+                    DropdownMenuItem(value: 'ID-1', child: Text('ID-1 card')),
+                    DropdownMenuItem(value: 'A4', child: Text('A4')),
+                    DropdownMenuItem(value: 'A5', child: Text('A5')),
+                    DropdownMenuItem(value: 'UNKNOWN', child: Text('Unknown')),
+                  ],
+                  onChanged: (value) => setState(() => searchSize = value ?? ''),
                 ),
-                items: const [
-                  DropdownMenuItem(value: '', child: Text('Any size')),
-                  DropdownMenuItem(value: 'ID-1', child: Text('ID-1 card')),
-                  DropdownMenuItem(value: 'A4', child: Text('A4')),
-                  DropdownMenuItem(value: 'A5', child: Text('A5')),
-                  DropdownMenuItem(value: 'UNKNOWN', child: Text('Unknown')),
-                ],
-                onChanged: (value) => setState(() => searchSize = value ?? ''),
               ),
-            ),
-            SizedBox(
-              width: 150,
-              child: DropdownButtonFormField<String>(
-                initialValue: searchFileType,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'File type',
-                  isDense: true,
+              SizedBox(
+                width: 150,
+                child: DropdownButtonFormField<String>(
+                  initialValue: searchFileType,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'File type',
+                    isDense: true,
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: '', child: Text('Any type')),
+                    DropdownMenuItem(value: 'pdf', child: Text('PDF')),
+                    DropdownMenuItem(value: 'jpg', child: Text('JPG')),
+                    DropdownMenuItem(value: 'jpeg', child: Text('JPEG')),
+                    DropdownMenuItem(value: 'png', child: Text('PNG')),
+                    DropdownMenuItem(value: 'tif', child: Text('TIF')),
+                    DropdownMenuItem(value: 'tiff', child: Text('TIFF')),
+                    DropdownMenuItem(value: 'docx', child: Text('DOCX')),
+                    DropdownMenuItem(value: 'html', child: Text('HTML')),
+                    DropdownMenuItem(value: 'txt', child: Text('TXT')),
+                  ],
+                  onChanged: (value) =>
+                      setState(() => searchFileType = value ?? ''),
                 ),
-                items: const [
-                  DropdownMenuItem(value: '', child: Text('Any type')),
-                  DropdownMenuItem(value: 'pdf', child: Text('PDF')),
-                  DropdownMenuItem(value: 'jpg', child: Text('JPG')),
-                  DropdownMenuItem(value: 'jpeg', child: Text('JPEG')),
-                  DropdownMenuItem(value: 'png', child: Text('PNG')),
-                  DropdownMenuItem(value: 'tif', child: Text('TIF')),
-                  DropdownMenuItem(value: 'tiff', child: Text('TIFF')),
-                  DropdownMenuItem(value: 'docx', child: Text('DOCX')),
-                  DropdownMenuItem(value: 'html', child: Text('HTML')),
-                  DropdownMenuItem(value: 'txt', child: Text('TXT')),
-                ],
-                onChanged: (value) =>
-                    setState(() => searchFileType = value ?? ''),
               ),
-            ),
-            OutlinedButton.icon(
-              onPressed: () => chooseSearchDate(from: true),
-              icon: const Icon(Icons.calendar_today_outlined, size: 16),
-              label: Text(searchDateFrom == null
-                  ? 'From date'
-                  : _dateQueryValue(searchDateFrom)),
-            ),
-            OutlinedButton.icon(
-              onPressed: () => chooseSearchDate(from: false),
-              icon: const Icon(Icons.event_outlined, size: 16),
-              label: Text(searchDateTo == null
-                  ? 'To date'
-                  : _dateQueryValue(searchDateTo)),
-            ),
-          ],
-        ),
+              OutlinedButton.icon(
+                onPressed: () => chooseSearchDate(from: true),
+                icon: const Icon(Icons.calendar_today_outlined, size: 16),
+                label: Text(searchDateFrom == null
+                    ? 'From date'
+                    : _dateQueryValue(searchDateFrom)),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => chooseSearchDate(from: false),
+                icon: const Icon(Icons.event_outlined, size: 16),
+                label: Text(searchDateTo == null
+                    ? 'To date'
+                    : _dateQueryValue(searchDateTo)),
+              ),
+            ],
+          ),
+        ],
         const SizedBox(height: 8),
         Expanded(
           child: Row(
@@ -5112,7 +5687,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 ListTile(
                   leading: const Icon(Icons.print_outlined),
                   title: const Text('Print with authentication mark'),
+                  subtitle: const Text('Send to printer or save PDF with HMAC QR mark'),
                   onTap: printSelected,
+                ),
+                ListTile(
+                  leading: const Icon(Icons.verified_user_outlined),
+                  title: const Text('Share with purpose watermark'),
+                  subtitle: const Text('Export masked Aadhaar with purpose stamp'),
+                  onTap: () => _showPurposeShareDialog(doc['id'] as int, fileName),
                 ),
                 ListTile(
                   leading: const Icon(Icons.picture_as_pdf_outlined),

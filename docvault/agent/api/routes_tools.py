@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from docvault.agent.core.config import get_settings
 from docvault.agent.core.database import get_connection, row_to_dict
+from docvault.agent.core.document_sources import local_only_document_predicate
 from docvault.agent.core.protection import read_file_bytes
 from docvault.agent.cloud.google_drive import materialize_drive_document
 from docvault.agent.core.watched_folders import load_watched_folder_records
@@ -51,6 +52,7 @@ class ChatMessagePayload(BaseModel):
 class QuestionPayload(BaseModel):
     question: str = Field(min_length=2, max_length=500)
     history: list[ChatMessagePayload] = Field(default_factory=list, max_length=8)
+    local_only: bool = False
 
 
 class DryRunPayload(BaseModel):
@@ -70,20 +72,24 @@ def _csv_cell(value: Any) -> str:
 
 
 @router.get("/reminders")
-def list_reminders(status: str | None = None):
+def list_reminders(status: str | None = None, local_only: bool = False):
     if status and status not in {"pending", "completed", "dismissed"}:
         raise HTTPException(400, "Reminder status must be pending, completed, or dismissed")
+    local_predicate = local_only_document_predicate("d")
     with get_connection() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT r.*, d.current_filename
             FROM reminders r
             LEFT JOIN documents d ON d.id=r.document_id
             WHERE (? IS NULL OR r.status=?)
+              AND (
+                ?=0 OR r.document_id IS NULL OR ({local_predicate})
+              )
             ORDER BY date(r.reminder_date), r.id
             LIMIT 1000
             """,
-            (status, status),
+            (status, status, int(local_only)),
         ).fetchall()
     return {"items": [row_to_dict(row) for row in rows]}
 
@@ -175,12 +181,18 @@ def _generate_local_answer(
 
 
 @router.post("/expiry/reminders")
-def create_expiry_reminders():
+def create_expiry_reminders(local_only: bool = False):
     today = date.today()
     created = []
+    local_predicate = local_only_document_predicate()
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT id,current_filename,expiry_date FROM documents WHERE expiry_date IS NOT NULL"
+            f"""
+            SELECT id,current_filename,expiry_date FROM documents
+            WHERE expiry_date IS NOT NULL
+              AND (?=0 OR {local_predicate})
+            """,
+            (int(local_only),),
         ).fetchall()
         for row in rows:
             try:
@@ -230,7 +242,7 @@ def ask_local_documents(payload: QuestionPayload):
     if not terms:
         raise HTTPException(400, "Question must contain searchable words")
     query = " OR ".join(f'"{term}"' for term in terms[:20])
-    result = search_documents(query)
+    result = search_documents(query, local_only=payload.local_only)
     sources = [
         {
             "document_id": item["id"],
@@ -414,17 +426,25 @@ def _image_to_png(image: Image.Image) -> bytes:
 
 
 @router.get("/export/documents.csv")
-def export_metadata_csv():
+def export_metadata_csv(local_only: bool = False):
     columns = (
         "id", "current_filename", "document_type", "decision", "status",
         "expiry_date", "created_at", "modified_at",
     )
+    source_filter = (
+        f"WHERE {local_only_document_predicate()}"
+        if local_only
+        else ""
+    )
     with get_connection() as conn:
-        total = conn.execute("SELECT COUNT(*) AS c FROM documents").fetchone()["c"]
+        total = conn.execute(
+            f"SELECT COUNT(*) AS c FROM documents {source_filter}"
+        ).fetchone()["c"]
         if total > 10000:
             raise HTTPException(413, "Metadata export is limited to 10,000 documents")
         rows = conn.execute(
-            f"SELECT {','.join(columns)} FROM documents ORDER BY id LIMIT 10000"
+            f"SELECT {','.join(columns)} FROM documents {source_filter} "
+            "ORDER BY id LIMIT 10000"
         ).fetchall()
     output = StringIO(newline="")
     writer = csv.writer(output)
@@ -442,22 +462,39 @@ def export_metadata_csv():
 
 
 @router.get("/export/archive")
-def export_document_archive(ids: list[int] = Query(default=[])):
+def export_document_archive(
+    ids: list[int] = Query(default=[]),
+    local_only: bool = False,
+):
     if len(ids) > 100:
         raise HTTPException(413, "An archive can contain at most 100 documents")
     with get_connection() as conn:
         if ids:
             placeholders = ",".join("?" for _ in ids)
+            local_filter = (
+                f" AND {local_only_document_predicate()}"
+                if local_only
+                else ""
+            )
             rows = conn.execute(
-                f"SELECT id,current_path,current_filename,sha256 FROM documents WHERE id IN ({placeholders})",
+                "SELECT id,current_path,current_filename,sha256 FROM documents "
+                f"WHERE id IN ({placeholders}){local_filter}",
                 ids,
             ).fetchall()
         else:
-            total = conn.execute("SELECT COUNT(*) AS c FROM documents").fetchone()["c"]
+            source_filter = (
+                f"WHERE {local_only_document_predicate()}"
+                if local_only
+                else ""
+            )
+            total = conn.execute(
+                f"SELECT COUNT(*) AS c FROM documents {source_filter}"
+            ).fetchone()["c"]
             if total > 100:
                 raise HTTPException(413, "Select up to 100 document IDs for an archive export")
             rows = conn.execute(
-                "SELECT id,current_path,current_filename,sha256 FROM documents ORDER BY id LIMIT 100"
+                "SELECT id,current_path,current_filename,sha256 FROM documents "
+                f"{source_filter} ORDER BY id LIMIT 100"
             ).fetchall()
     found = {row["id"] for row in rows}
     missing = sorted(set(ids) - found)

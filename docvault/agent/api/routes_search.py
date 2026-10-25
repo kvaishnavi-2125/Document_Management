@@ -24,6 +24,7 @@ def search(
     decision: str | None = None,
     status: str | None = None,
     drive_only: bool = False,
+    local_only: bool = False,
 ):
     if file_type is not None:
         file_type = file_type.strip().lower().lstrip(".")
@@ -40,4 +41,5 @@ def search(
         decision=decision,
         status=status,
         drive_only=drive_only,
+        local_only=local_only,
     )

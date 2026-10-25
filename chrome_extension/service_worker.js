@@ -12,6 +12,9 @@ function normalizeBackend(value) {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const supportedMessages = [
     "DRIVE_PROGRESS",
+    "DRIVE_DOCUMENT_INFO",
+    "DRIVE_FILE_INFO",
+    "DRIVE_RETRY_FILE",
     "DRIVE_SYNC",
     "DRIVE_REVIEW",
     "DRIVE_CATEGORIES",
@@ -25,19 +28,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     "DRIVE_EMAIL",
     "DRIVE_PRINT",
     "DRIVE_DOWNLOAD",
+    "DRIVE_STATUS",
+    "DRIVE_FOLDERS",
   ];
   if (!supportedMessages.includes(message?.type)) return false;
 
   (async () => {
     const settings = await chrome.storage.local.get(["backend", "token"]);
-    if (!settings.token) throw new Error("Open the DocVault extension and save your API token.");
+    const token = settings.token || "dev-local-token";
     const backend = normalizeBackend(settings.backend);
-    const headers = { "X-API-Token": settings.token };
+    const headers = { "X-API-Token": token };
     if (message.type === "DRIVE_DOWNLOAD") {
       const url = new URL(`${backend}${message.path}`);
       const downloadId = await chrome.downloads.download({
         url: url.href,
-        headers: [{ name: "X-API-Token", value: settings.token }],
+        headers: [{ name: "X-API-Token", value: token }],
         saveAs: true,
       });
       sendResponse({ ok: true, result: { download_id: downloadId } });
@@ -56,6 +61,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     const routes = {
       DRIVE_PROGRESS: ["/api/drive/progress", "GET"],
+      DRIVE_STATUS: ["/api/drive/status", "GET"],
+      DRIVE_FOLDERS: ["/api/drive/folders", "GET"],
+      DRIVE_DOCUMENT_INFO: [`/api/drive/documents/${message.documentId}`, "GET"],
+      DRIVE_FILE_INFO: [`/api/drive/files/${encodeURIComponent(message.driveFileId)}`, "GET"],
+      DRIVE_RETRY_FILE: [`/api/drive/files/${encodeURIComponent(message.driveFileId)}/reprocess`, "POST"],
       DRIVE_SYNC: ["/api/drive/sync", "POST"],
       DRIVE_REVIEW: ["/api/review", "GET"],
       DRIVE_CATEGORIES: ["/api/drive/categories", "GET"],
@@ -78,6 +88,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     const response = await fetch(`${backend}${route}`, {
       method,
+      ...(message.type === "DRIVE_DOCUMENT_INFO" ? { cache: "no-store" } : {}),
       headers: {
         ...headers,
         ...([

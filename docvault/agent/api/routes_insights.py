@@ -1,10 +1,20 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 
+from docvault.agent.core.config import get_settings
 from docvault.agent.core.database import get_connection, row_to_dict
+from docvault.agent.core.document_sources import local_only_document_predicate
+from docvault.agent.pipeline.bundles import (
+    evaluate_application_bundle,
+    generate_application_bundle_pdf,
+    list_application_checklists,
+)
+from docvault.agent.pipeline.consistency import run_consistency_audit
 
 from .auth import require_token
 
@@ -46,21 +56,35 @@ def dashboard():
 
 
 @router.get("/categories")
-def categories():
+def categories(local_only: bool = False):
+    document_source_filter = (
+        f"AND {local_only_document_predicate()}"
+        if local_only
+        else ""
+    )
+    tag_source_filter = (
+        "AND EXISTS (SELECT 1 FROM documents d "
+        f"WHERE d.id=dt.document_id AND {local_only_document_predicate('d')})"
+        if local_only
+        else ""
+    )
     with get_connection() as conn:
         by_type = [
             {"name": row["document_type"] or "other", "count": row["c"]}
             for row in conn.execute(
-                "SELECT COALESCE(document_type, 'other') AS document_type, COUNT(*) AS c FROM documents GROUP BY document_type ORDER BY c DESC"
+                "SELECT COALESCE(document_type, 'other') AS document_type, "
+                "COUNT(*) AS c FROM documents WHERE 1=1 "
+                f"{document_source_filter} GROUP BY document_type ORDER BY c DESC"
             ).fetchall()
         ]
         by_tag = [
             {"name": row["name"], "count": row["c"]}
             for row in conn.execute(
-                """
+                f"""
                 SELECT t.name, COUNT(*) AS c
                 FROM tags t
                 JOIN document_tags dt ON dt.tag_id=t.id
+                WHERE 1=1 {tag_source_filter}
                 GROUP BY t.name
                 ORDER BY c DESC
                 """
@@ -70,14 +94,23 @@ def categories():
 
 
 @router.get("/activity")
-def activity(limit: int = 100):
+def activity(limit: int = 100, local_only: bool = False):
     safe_limit = min(max(limit, 1), 500)
+    source_filter = (
+        "WHERE a.document_id IS NULL OR EXISTS ("
+        "SELECT 1 FROM documents d "
+        f"WHERE d.id=a.document_id AND {local_only_document_predicate('d')}"
+        ")"
+        if local_only
+        else ""
+    )
     with get_connection() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT a.*, d.current_filename
             FROM audit_log a
             LEFT JOIN documents d ON d.id=a.document_id
+            {source_filter}
             ORDER BY a.timestamp DESC
             LIMIT ?
             """,
@@ -87,7 +120,7 @@ def activity(limit: int = 100):
 
 
 @router.get("/expiry")
-def expiry():
+def expiry(local_only: bool = False):
     today = date.today()
     buckets = {
         "expired": 0,
@@ -96,12 +129,18 @@ def expiry():
         "upcoming_90_days": 0,
     }
     docs = []
+    source_filter = (
+        f"AND {local_only_document_predicate()}"
+        if local_only
+        else ""
+    )
     with get_connection() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT id, current_filename, document_type, expiry_date, decision, status
             FROM documents
             WHERE expiry_date IS NOT NULL
+              {source_filter}
             ORDER BY date(expiry_date) ASC
             """
         ).fetchall()
@@ -128,3 +167,73 @@ def expiry():
             buckets[bucket] += 1
         docs.append({**item, "days_remaining": days, "bucket": bucket})
     return {"buckets": buckets, "documents": docs}
+
+
+@router.get("/insights/consistency")
+def document_consistency():
+    return run_consistency_audit()
+
+
+@router.get("/reminders/unindexed")
+def unindexed_reminders():
+    with get_connection() as conn:
+        unindexed_rows = conn.execute(
+            """
+            SELECT id, current_filename, created_at, status
+            FROM documents
+            WHERE status IN ('new', 'needs_review', 'review_recommended')
+            ORDER BY created_at ASC
+            """
+        ).fetchall()
+        settings = get_settings()
+        inbox_dir = settings.inbox_dir
+        inbox_count = 0
+        if inbox_dir.exists():
+            inbox_count = len([f for f in inbox_dir.iterdir() if f.is_file()])
+
+    total_unindexed = len(unindexed_rows) + inbox_count
+    reminder_needed = total_unindexed > 0
+    message = (
+        f"You have {total_unindexed} unindexed document(s) waiting for filing."
+        if reminder_needed
+        else "All documents are indexed and organized."
+    )
+    return {
+        "reminder_active": reminder_needed,
+        "total_unindexed": total_unindexed,
+        "review_queue_count": len(unindexed_rows),
+        "inbox_unprocessed_count": inbox_count,
+        "message": message,
+        "patent_reference": "Granted Patent Spec ¶71: Unindexed Folder Periodic Reminder",
+    }
+
+
+@router.get("/bundles/checklists")
+def bundle_checklists():
+    return {"checklists": list_application_checklists()}
+
+
+@router.get("/bundles/{checklist_id}/check")
+def check_bundle(checklist_id: str):
+    try:
+        return evaluate_application_bundle(checklist_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/bundles/{checklist_id}/export")
+def export_bundle(checklist_id: str):
+    try:
+        settings = get_settings()
+        out_dir = settings.data_dir / "bundles"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"application_bundle_{checklist_id}.pdf"
+        generate_application_bundle_pdf(checklist_id, out_path)
+        return FileResponse(
+            path=out_path,
+            media_type="application/pdf",
+            filename=f"DocVault_Bundle_{checklist_id}.pdf",
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+

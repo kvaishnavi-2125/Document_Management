@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import tempfile
@@ -20,6 +21,7 @@ from starlette.background import BackgroundTask
 from docvault.agent.core.audit import write_audit
 from docvault.agent.core.config import get_doc_types, get_settings
 from docvault.agent.core.database import get_connection, row_to_dict
+from docvault.agent.core.document_sources import local_only_document_predicate
 from docvault.agent.core.hashing import sha256_file
 from docvault.agent.core.protection import (
     create_plaintext_temporary,
@@ -240,10 +242,21 @@ async def classify_upload(file: UploadFile = File(...)):
 
 
 @router.get("")
-def documents():
+def documents(local_only: bool = False):
+    source_filter = (
+        f"WHERE {local_only_document_predicate()}"
+        if local_only
+        else ""
+    )
     with get_connection() as conn:
-        rows = conn.execute("SELECT * FROM documents ORDER BY modified_at DESC LIMIT 200").fetchall()
-        return {"documents": [row_to_dict(row) for row in rows]}
+        rows = conn.execute(
+            f"SELECT * FROM documents {source_filter} "
+            "ORDER BY modified_at DESC LIMIT 200"
+        ).fetchall()
+        total = conn.execute(
+            f"SELECT COUNT(*) AS count FROM documents {source_filter}"
+        ).fetchone()["count"]
+        return {"documents": [row_to_dict(row) for row in rows], "total": total}
 
 
 @router.post("/upload")
@@ -448,9 +461,9 @@ def download_document(document_id: int):
 
 
 @router.post("/{document_id}/print")
-def print_document(document_id: int):
+def print_document(document_id: int, download: bool = False):
     startfile = getattr(os, "startfile", None)
-    if startfile is None:
+    if not download and startfile is None:
         raise HTTPException(501, "Printing is available only on Windows")
     with get_connection() as conn:
         row = conn.execute("SELECT current_path,sha256 FROM documents WHERE id=?", (document_id,)).fetchone()
@@ -472,14 +485,29 @@ def print_document(document_id: int):
         create_authenticated_print_copy(plaintext_source, print_copy, document_id, row["sha256"])
         encrypt_file_at_rest(print_copy)
         plaintext_print_copy = create_plaintext_temporary(print_copy)
-        startfile(str(plaintext_print_copy), "print")
+        if download:
+            with get_connection() as conn:
+                write_audit(
+                    conn,
+                    document_id=document_id,
+                    action="authenticated_print_download",
+                    metadata={"sha256": row["sha256"], "print_copy": str(print_copy)},
+                )
+            return FileResponse(
+                plaintext_print_copy,
+                media_type="application/pdf",
+                filename=f"document_{document_id}_authenticated.pdf",
+                background=BackgroundTask(plaintext_print_copy.unlink, missing_ok=True),
+            )
+        if os.environ.get("DOCVAULT_SIMULATION_MODE") != "true" and startfile is not None:
+            startfile(str(plaintext_print_copy), "print")
     except (fitz.FileDataError, ValueError) as exc:
         raise HTTPException(422, "An authenticated print copy could not be created for this document") from exc
     except OSError as exc:
         raise HTTPException(500, "The document could not be sent to the default printer") from exc
     finally:
         plaintext_source.unlink(missing_ok=True)
-        if plaintext_print_copy is not None:
+        if not download and plaintext_print_copy is not None:
             schedule_temporary_cleanup(plaintext_print_copy)
     with get_connection() as conn:
         write_audit(
@@ -617,24 +645,35 @@ def reprocess_alias(document_id: int):
 def _reprocess_document(document_id: int):
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT current_path FROM documents WHERE id=?",
+            """
+            SELECT d.current_path,f.drive_file_id
+            FROM documents d
+            LEFT JOIN drive_files f ON f.document_id=d.id
+            WHERE d.id=?
+            """,
             (document_id,),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Document not found")
-    path = Path(row["current_path"])
     downloaded_path: Path | None = None
-    if not path.is_file():
+    if row["drive_file_id"] is not None:
         try:
-            downloaded_path = download_drive_document(document_id)
-            path = downloaded_path
+            downloaded_path = download_drive_document(
+                document_id,
+                refresh_tracking=True,
+            )
         except FileNotFoundError as exc:
-            raise HTTPException(404, "Document file missing") from exc
-    try:
-        new_id = process_document(path, sha256_file(path), reprocess_document_id=document_id)
-    finally:
-        if downloaded_path is not None:
-            downloaded_path.unlink(missing_ok=True)
+            raise HTTPException(404, "Drive document could not be downloaded") from exc
+        path = downloaded_path
+    else:
+        path = Path(row["current_path"])
+        if not path.is_file():
+            raise HTTPException(404, "Document file missing")
+    new_id = process_document(
+        path,
+        sha256_file(path),
+        reprocess_document_id=document_id,
+    )
     with get_connection() as conn:
         drive_source = conn.execute(
             """
@@ -671,6 +710,143 @@ def revert(document_id: int):
 @router.post("/{document_id}/revert")
 def revert_alias(document_id: int):
     return _revert_document(document_id)
+
+
+@router.post("/{document_id}/open-folder")
+def open_document_folder(document_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT current_path FROM documents WHERE id=?", (document_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Document not found")
+        path = Path(row["current_path"])
+        if not path.exists():
+            raise HTTPException(404, "Document file does not exist on disk")
+        import subprocess
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer", f"/select,{str(path.resolve())}"])
+            else:
+                subprocess.Popen(["xdg-open", str(path.parent.resolve())])
+        except Exception as exc:
+            raise HTTPException(500, f"Could not open folder: {exc}") from exc
+        return {"document_id": document_id, "folder": str(path.parent), "status": "opened"}
+
+
+@router.get("/{document_id}/provenance")
+def document_provenance(document_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM documents WHERE id=?", (document_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Document not found")
+        doc_dict = row_to_dict(row) or {}
+        fields = [row_to_dict(r) for r in conn.execute(
+            "SELECT field_name, field_value, confidence, validated FROM fields WHERE document_id=?", (document_id,)
+        )]
+        audits = [row_to_dict(r) for r in conn.execute(
+            "SELECT action, timestamp, old_filename, new_filename FROM audit_log WHERE document_id=? ORDER BY id ASC", (document_id,)
+        )]
+        tags = [r["name"] for r in conn.execute(
+            "SELECT t.name FROM tags t JOIN document_tags dt ON dt.tag_id=t.id WHERE dt.document_id=?", (document_id,)
+        )]
+        evidence = []
+        if doc_dict.get("evidence_json"):
+            try:
+                evidence = json.loads(doc_dict["evidence_json"])
+            except Exception:
+                evidence = [str(doc_dict["evidence_json"])]
+        conf = float(doc_dict.get("classification_confidence") or 0.0)
+        conf_level = "High" if conf >= 0.85 else ("Medium" if conf >= 0.65 else "Low")
+
+        return {
+            "document_id": document_id,
+            "filename": doc_dict.get("current_filename"),
+            "document_type": doc_dict.get("document_type"),
+            "decision": doc_dict.get("decision"),
+            "confidence_score": conf,
+            "confidence_level": conf_level,
+            "confidence_percentage": f"{int(round(conf * 100))}%",
+            "physical_size": {
+                "width_mm": doc_dict.get("size_width_mm"),
+                "height_mm": doc_dict.get("size_height_mm"),
+                "size_class": doc_dict.get("size_class"),
+                "size_confidence": doc_dict.get("size_confidence"),
+            },
+            "evidence": evidence,
+            "fields": fields,
+            "tags": tags,
+            "history": audits,
+        }
+
+
+class PurposeSharePayload(BaseModel):
+    purpose: str = Field(min_length=2, max_length=120)
+
+
+@router.post("/verify-printed-copy")
+async def verify_printed_copy_endpoint(file: UploadFile = File(...)):
+    from docvault.agent.pipeline.printing import verify_printed_copy
+    suffix = Path(file.filename or "scan.png").suffix or ".png"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(await file.read())
+        tmp.flush()
+        tmp_name = tmp.name
+    tmp_path = Path(tmp_name)
+    try:
+        result = verify_printed_copy(tmp_path)
+        return result
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+
+@router.post("/{document_id}/purpose-share")
+def purpose_share_document(document_id: int, payload: PurposeSharePayload):
+    import re
+    from docvault.agent.pipeline.purpose_share import create_purpose_masked_copy
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM documents WHERE id=?", (document_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Document not found")
+        doc_dict = row_to_dict(row)
+        aadhaar_row = conn.execute(
+            "SELECT field_value FROM fields WHERE document_id=? AND field_name='aadhaar_number' LIMIT 1",
+            (document_id,),
+        ).fetchone()
+        aadhaar_num = aadhaar_row["field_value"] if aadhaar_row else None
+
+    src_path = Path(doc_dict["current_path"])
+    if not src_path.exists():
+        raise HTTPException(404, "Original document file does not exist on disk")
+
+    settings = get_settings()
+    out_dir = settings.data_dir / "purpose_shares"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clean_purpose = re.sub(r"[^a-zA-Z0-9_-]", "_", payload.purpose)[:30]
+    out_name = f"{src_path.stem}_{clean_purpose}_shared.pdf"
+    dest_path = out_dir / out_name
+
+    plain_tmp = create_plaintext_temporary(src_path)
+    try:
+        create_purpose_masked_copy(plain_tmp, dest_path, payload.purpose, aadhaar_number=aadhaar_num)
+    finally:
+        schedule_temporary_cleanup(plain_tmp)
+
+    with get_connection() as conn:
+        write_audit(
+            conn,
+            document_id=document_id,
+            action="purpose_share_created",
+            metadata={"purpose": payload.purpose, "output_filename": out_name},
+        )
+
+    return FileResponse(
+        path=dest_path,
+        media_type="application/pdf",
+        filename=out_name,
+    )
 
 
 def _revert_document(document_id: int):

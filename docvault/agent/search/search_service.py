@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from docvault.agent.core.database import get_connection, row_to_dict
+from docvault.agent.core.document_sources import local_only_document_predicate
 from docvault.agent.core.privacy import mask_sensitive_document_payload
 
 
@@ -34,6 +35,7 @@ def search_documents(
     decision: str | None = None,
     status: str | None = None,
     drive_only: bool = False,
+    local_only: bool = False,
 ) -> dict[str, Any]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -60,6 +62,8 @@ def search_documents(
         clauses.append(
             "EXISTS (SELECT 1 FROM drive_files df WHERE df.document_id=d.id)"
         )
+    if local_only:
+        clauses.append(local_only_document_predicate("d"))
     if date_from:
         clauses.append("date(d.created_at)>=date(?)")
         params.append(date_from)

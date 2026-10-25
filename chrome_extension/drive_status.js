@@ -8,36 +8,44 @@
   const style = document.createElement("style");
   style.textContent = `
     :host { all: initial; }
+    .dashboard-overlay { position: fixed; inset: 0; z-index: 2147483646;
+      display: grid; place-items: center; padding: 16px; background: #0f172a66; }
+    .dashboard-overlay[hidden] { display: none; }
     .panel {
-      position: fixed; right: 20px; bottom: 20px; z-index: 2147483647;
-      width: 340px; max-height: min(70vh, 520px); overflow: auto;
+      display: flex; flex-direction: column; width: min(620px, calc(100vw - 32px));
+      max-height: min(84vh, 760px); overflow: hidden;
       color: #172033; background: #fff; border: 1px solid #cbd5e1;
-      border-radius: 12px; box-shadow: 0 12px 36px #0f172a33;
+      border-radius: 14px; box-shadow: 0 18px 55px #0f172a44;
       font: 13px/1.45 "Segoe UI", Arial, sans-serif;
     }
     .head { display: grid; grid-template-columns: minmax(0, 1fr) 30px; gap: 11px;
       padding: 14px; color: #fff; background: linear-gradient(120deg, #367f77, #2c8178);
       border-radius: 11px 11px 0 0; }
     .head-title { display: flex; align-items: center; min-height: 30px; font-size: 15px; font-weight: 750; }
-    .head-actions { display: grid; grid-column: 1 / -1; grid-template-columns: 1fr 1fr; gap: 9px; }
+    .head-actions { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
     .head button { min-height: 39px; border: 1px solid #ffffff66; border-radius: 9px;
       color: white; background: #ffffff18; font: inherit; font-size: 12px; font-weight: 700;
       cursor: pointer; transition: background .15s ease, transform .15s ease; }
     .head button:hover { background: #ffffff30; transform: translateY(-1px); }
     .head button:focus-visible, .actions button:focus-visible { outline: 2px solid white; outline-offset: 2px; }
-    .head .search-button { color: #2c8178; background: white; border-color: white; }
-    .head .search-button:hover { background: #e5f3f0; }
+    .head .search-button, .head .ask-button, .head .review-button {
+      color: #2c8178; background: white; border-color: white; }
+    .head .search-button:hover, .head .ask-button:hover, .head .review-button:hover { background: #e5f3f0; }
     .head .minimize-button { grid-column: 2; grid-row: 1; width: 30px; min-height: 30px;
       border-color: #ffffff44; font-size: 18px; }
-    .body { padding: 12px 14px; }
+    .body { flex: 1; min-height: 0; padding: 12px 14px; overflow: auto; }
     .status { margin: 0 0 10px; }
-    .source { padding: 9px 0; border-top: 1px solid #e2e8f0; }
+    .source { margin-top: 9px; padding: 10px; border: 1px solid #e2e8f0;
+      border-radius: 9px; background: #fff; }
     .source strong { display: block; overflow-wrap: anywhere; }
     .muted { margin: 4px 0; color: #64748b; font-size: 12px; overflow-wrap: anywhere; }
     .error { color: #b42318; }
     .progress { height: 7px; margin: 7px 0; overflow: hidden; background: #e2e8f0; border-radius: 5px; }
     .progress > div { height: 100%; background: #2c8178; transition: width .2s ease; }
-    .files { margin: 6px 0 0; padding-left: 17px; font-size: 11px; }
+    .progress.indeterminate > div { width: 35%; animation: progress-slide 1.1s ease-in-out infinite alternate; }
+    @keyframes progress-slide { from { transform: translateX(-10%); } to { transform: translateX(190%); } }
+    .files { max-height: 230px; margin: 6px 0 0; padding: 0 4px 0 17px;
+      overflow-y: auto; font-size: 11px; }
     .files li { margin: 3px 0; overflow-wrap: anywhere; }
     .file-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 7px; }
     .file-row span { overflow-wrap: anywhere; }
@@ -64,9 +72,10 @@
     .modal input, .modal select { box-sizing: border-box; width: 100%; padding: 10px;
       border: 1px solid #cbd5e1; border-radius: 7px; color: #172033; background: white; font: inherit; }
     .modal input[hidden] { display: none; }
-    .preview-frame { height: min(30vh, 230px); overflow: auto;
-      border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
-    .preview-frame img { display: block; max-width: none; max-height: none; }
+    .preview-frame { height: min(65vh, 700px); display: flex; align-items: center; justify-content: center;
+      overflow: hidden; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
+    .preview-frame img { display: block; width: 100%; height: 100%; min-width: 0; min-height: 0;
+      object-fit: contain; }
     .chat-overlay { position: fixed; inset: 0; z-index: 2147483647; display: grid;
       align-items: end; justify-items: end; padding: 20px; pointer-events: none; }
     .chat-overlay[hidden] { display: none; }
@@ -167,6 +176,13 @@
     .collapsed { position: fixed; right: 20px; bottom: 20px; z-index: 2147483647;
       padding: 11px 14px; border: 0; border-radius: 24px; color: white;
       background: #2c8178; box-shadow: 0 8px 24px #0f172a33; font-weight: 700; cursor: pointer; }
+    @media (max-width: 480px) {
+      .dashboard-overlay { padding: 8px; }
+      .panel { width: calc(100vw - 16px); max-height: 90vh; }
+      .head { padding: 11px; }
+      .body { padding: 10px; }
+      .files { max-height: 34vh; }
+    }
     .success-toast { position: fixed; top: 24px; left: 50%; z-index: 2147483647;
       display: flex; align-items: center; gap: 12px; min-width: 280px; max-width: min(440px, 90vw);
       padding: 14px 18px; transform: translateX(-50%); color: #174f46;
@@ -197,6 +213,8 @@
   shadow.append(successToast);
   let successToastTimer;
 
+  const dashboardOverlay = element("div", "dashboard-overlay");
+  dashboardOverlay.hidden = true;
   const panel = document.createElement("section");
   panel.className = "panel";
   const header = document.createElement("div");
@@ -335,6 +353,9 @@
   const askButton = element("button", "ask-button", "Ask DocVault");
   askButton.type = "button";
   askButton.title = "Ask about documents in your Drive library or expiry dates";
+  const reviewButton = element("button", "review-button", "Review");
+  reviewButton.type = "button";
+  reviewButton.title = "Jump to documents that need review";
   const chatOverlay = element("div", "chat-overlay");
   chatOverlay.hidden = true;
   const chat = element("section", "chat");
@@ -358,25 +379,27 @@
   chatOverlay.append(chat);
   const chatHistory = [];
   const headerActions = element("div", "head-actions");
-  headerActions.append(searchButton, askButton);
+  headerActions.append(searchButton, askButton, reviewButton);
   header.append(heading, closeButton, headerActions);
   const body = document.createElement("div");
   body.className = "body";
   panel.append(header, body);
+  dashboardOverlay.append(panel);
 
   const collapsedButton = document.createElement("button");
   collapsedButton.className = "collapsed";
   collapsedButton.type = "button";
   collapsedButton.textContent = "DocVault";
-  collapsedButton.hidden = true;
+  collapsedButton.hidden = false;
   const modalOverlay = element("div", "modal-overlay");
   modalOverlay.hidden = true;
-  shadow.append(panel, collapsedButton, modalOverlay, chatOverlay, searchOverlay);
+  shadow.append(dashboardOverlay, collapsedButton, modalOverlay, chatOverlay, searchOverlay);
   document.documentElement.append(host);
 
   let reviewItems = [];
   let categories = [];
   let activeReviewId = null;
+  let activeProcessDialog = false;
   const dismissedReviewIds = new Set();
   const selectedSearchIds = () => Array.from(
     searchResults.querySelectorAll(".search-result input[type=checkbox]:checked"),
@@ -428,11 +451,6 @@
         const title = element("strong", "", documentRecord.current_filename);
         resultHead.append(checkbox, title);
         card.append(resultHead);
-        card.append(element(
-          "small",
-          "",
-          `${String(documentRecord.document_type || "unclassified").replaceAll("_", " ")} · ${documentRecord.created_at || "date unknown"} · ${documentRecord.size_class || "size unknown"} · ${documentRecord.mime_type || "file type unknown"}`,
-        ));
         const tagsRow = element("div", "search-result-tags");
         const tags = document.createElement("input");
         tags.value = (documentRecord.tags || []).join(", ");
@@ -615,12 +633,21 @@
   });
 
   closeButton.addEventListener("click", () => {
-    panel.hidden = true;
+    dashboardOverlay.hidden = true;
     collapsedButton.hidden = false;
   });
   collapsedButton.addEventListener("click", () => {
-    panel.hidden = false;
     collapsedButton.hidden = true;
+    dashboardOverlay.hidden = false;
+    refresh();
+  });
+  reviewButton.addEventListener("click", () => {
+    const reviewSection = body.querySelector("#drive-review-section");
+    if (reviewSection) {
+      reviewSection.scrollIntoView({ behavior: "smooth", block: "start" });
+    } else {
+      body.prepend(element("p", "status", "No documents are waiting for review."));
+    }
   });
 
   function element(tag, className, text) {
@@ -652,7 +679,86 @@
     modalOverlay.replaceChildren();
   }
 
+  function closeProcessDialog() {
+    activeProcessDialog = false;
+    modalOverlay.hidden = true;
+    modalOverlay.replaceChildren();
+  }
+
+  function confirmSingleFileProcessing(file, triggerButton) {
+    activeProcessDialog = true;
+    modalOverlay.hidden = false;
+    const modal = element("section", "modal");
+    modal.setAttribute("role", "alertdialog");
+    modal.setAttribute("aria-modal", "true");
+    const header = element("header", "modal-head");
+    header.append(element("span", "", "Process one document"));
+    const content = element("div", "modal-body");
+    content.append(
+      element("strong", "", file.name || "Selected document"),
+      element(
+        "p",
+        "muted",
+        "DocVault will download and classify only this document. Other files in this Drive folder will not be processed.",
+      ),
+    );
+    const footer = element("footer", "modal-foot");
+    const cancel = element("button", "", "Cancel");
+    cancel.type = "button";
+    cancel.addEventListener("click", closeProcessDialog);
+    const process = element("button", "primary", file.document_id ? "Process this document" : "Retry processing");
+    process.type = "button";
+    process.addEventListener("click", async () => {
+      if (process.dataset.completed === "true") {
+        closeProcessDialog();
+        return;
+      }
+      process.disabled = true;
+      cancel.disabled = true;
+      process.textContent = "Processing…";
+      triggerButton.disabled = true;
+      triggerButton.textContent = "Processing…";
+      const progress = element("div", "progress indeterminate");
+      progress.append(document.createElement("div"));
+      content.append(progress, element("p", "muted", "Processing the selected document…"));
+      try {
+        const result = file.document_id
+          ? await send("DRIVE_REPROCESS", { documentId: file.document_id })
+          : await send("DRIVE_RETRY_FILE", { driveFileId: file.drive_file_id });
+        if (result.status === "failed") {
+          throw new Error(result.error || "DocVault could not process this document. Try again later.");
+        }
+        progress.remove();
+        content.append(element(
+          "p",
+          "status",
+          `Finished processing ${file.name}. Result: ${String(result.status || "complete").replaceAll("_", " ")}.`,
+        ));
+        process.dataset.completed = "true";
+        process.textContent = "Done";
+        cancel.hidden = true;
+        process.disabled = false;
+        triggerButton.disabled = false;
+        triggerButton.textContent = "Process again";
+        await refresh();
+      } catch (error) {
+        progress.remove();
+        content.append(element("p", "error", `Could not process ${file.name}: ${error.message}`));
+        process.textContent = "Try again";
+        process.disabled = false;
+        cancel.disabled = false;
+        triggerButton.disabled = false;
+        triggerButton.textContent = "Process again";
+      }
+    });
+    footer.append(cancel, process);
+    modal.append(header, content, footer);
+    modalOverlay.replaceChildren(modal);
+    process.focus();
+  }
+
   async function openReview(item) {
+    activeProcessDialog = false;
     activeReviewId = item.id;
     modalOverlay.hidden = false;
     const modal = element("section", "modal");
@@ -857,20 +963,41 @@
         const item = document.createElement("li");
         const fileRow = element("div", "file-row");
         fileRow.append(element("span", "", `${file.name}: ${result}${error}`));
-        if (file.status === "processed" && file.document_id) {
-          const reprocess = element("button", "", "Reclassify");
+        if (
+          (file.status === "processed" && file.document_id)
+          || (file.status === "failed" && file.drive_file_id)
+        ) {
+          const reprocess = element(
+            "button",
+            "",
+            file.status === "failed" ? "Retry processing" : "Process again",
+          );
           reprocess.type = "button";
           reprocess.addEventListener("click", async () => {
             reprocess.disabled = true;
-            reprocess.textContent = "Working…";
+            reprocess.textContent = "Checking name…";
             try {
-              const outcome = await send("DRIVE_REPROCESS", { documentId: file.document_id });
-              body.prepend(element("p", "status", `Reclassified ${file.name}. Result: ${outcome.status}.`));
-              await refresh();
+              const current = file.document_id
+                ? await send("DRIVE_DOCUMENT_INFO", {
+                  documentId: file.document_id,
+                })
+                : await send("DRIVE_FILE_INFO", {
+                  driveFileId: file.drive_file_id,
+                });
+              const currentName = String(current?.name || "").trim();
+              if (!currentName) {
+                throw new Error("Google Drive did not return the current filename.");
+              }
+              file.name = currentName;
+              confirmSingleFileProcessing(file, reprocess);
             } catch (error) {
               reprocess.disabled = false;
-              reprocess.textContent = "Reclassify";
-              body.prepend(element("p", "status error", `Could not reclassify ${file.name}: ${error.message}`));
+              reprocess.textContent = file.status === "failed" ? "Retry processing" : "Process again";
+              body.prepend(element(
+                "p",
+                "status error",
+                `Could not refresh ${file.name} from Drive: ${error.message}`,
+              ));
             }
           });
           fileRow.append(reprocess);
@@ -906,6 +1033,7 @@
     const pendingReviews = reviewItems.filter((item) => item.drive_file_id);
     if (pendingReviews.length) {
       const reviewSection = element("section", "source");
+      reviewSection.id = "drive-review-section";
       reviewSection.append(element("strong", "", `Human review · ${pendingReviews.length} document${pendingReviews.length === 1 ? "" : "s"}`));
       for (const item of pendingReviews) {
         const card = element("div", "review");
@@ -918,7 +1046,9 @@
       }
       body.append(reviewSection);
       const next = pendingReviews.find((item) => !dismissedReviewIds.has(item.id));
-      if (next && activeReviewId === null) window.setTimeout(() => openReview(next), 0);
+      if (next && activeReviewId === null && !activeProcessDialog) {
+        window.setTimeout(() => openReview(next), 0);
+      }
     }
 
     const actions = element("div", "actions");

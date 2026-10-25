@@ -89,7 +89,19 @@ def get_settings() -> Settings:
         or model_parts.password is not None
     ):
         raise ValueError("Optional generation requires a loopback-only local model HTTP endpoint")
+    data_dir_env = os.getenv("DOCVAULT_DATA_DIR")
+    data_dir = Path(data_dir_env).resolve() if data_dir_env else ROOT / "data"
     settings = Settings(
+        root_dir=ROOT,
+        config_dir=ROOT / "config",
+        data_dir=data_dir,
+        inbox_dir=data_dir / "inbox",
+        organized_dir=data_dir / "organized",
+        review_dir=data_dir / "review",
+        failed_dir=data_dir / "failed",
+        samples_dir=data_dir / "samples",
+        database_path=data_dir / "database" / "docvault.db",
+        logs_dir=ROOT / "logs",
         host=host,
         port=int(os.getenv("DOCVAULT_PORT", "8000")),
         api_token=api_token,

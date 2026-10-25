@@ -8,68 +8,228 @@
   </head>
   <body>
     <main>
-      <header>
-        <h1>DocVault</h1>
-        <p>Google Drive smart organizer</p>
+      <!-- Header -->
+      <header class="app-header">
+        <div class="header-brand">
+          <div class="brand-icon">DV</div>
+          <div>
+            <h1>DocVault</h1>
+            <p>Private Document Manager</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="connection-badge" class="badge-offline">Checking...</span>
+          <button id="toggle-settings-btn" class="icon-button" title="Connection Settings" aria-label="Settings">⚙</button>
+        </div>
       </header>
 
-      <section>
-        <h2>Connection</h2>
-        <label for="backend">Local DocVault API</label>
-        <input id="backend" type="url" value="http://127.0.0.1:8000" autocomplete="url">
-
-        <label for="token">API token</label>
-        <input id="token" type="password" autocomplete="off" spellcheck="false">
-        <button id="save-settings" class="secondary" type="button">Save connection</button>
-      </section>
-
-      <section>
-        <h2>Drive folder</h2>
-        <p id="drive-connection" class="muted">Checking Google Drive connection…</p>
-        <button id="connect-drive" class="secondary" type="button">Connect Google Drive</button>
-        <label for="folder">Folder URL or ID</label>
-        <input id="folder" type="url" placeholder="https://drive.google.com/drive/folders/…">
-        <label class="check"><input id="recursive" type="checkbox" checked> Include subfolders</label>
-        <label class="check approval">
-          <input id="approve-writeback" type="checkbox">
-          I approve DocVault renaming and moving files in this Drive folder.
-        </label>
-        <button id="add-readonly" class="secondary" type="button">Add as read-only source</button>
-        <button id="add-organize" type="button" disabled>Approve &amp; organize this folder</button>
-        <div class="button-row">
-          <button id="sync-drive" type="button">Sync now</button>
-          <button id="refresh-drive" class="secondary" type="button">Refresh</button>
+      <!-- Collapsible Settings Panel -->
+      <div id="settings-drawer" class="settings-drawer" hidden>
+        <div class="drawer-header">
+          <h3>Local Connection</h3>
+          <button id="close-settings-btn" class="drawer-close" aria-label="Close">✕</button>
         </div>
-        <div id="sources" class="list"></div>
-      </section>
+        <label for="backend-input">DocVault Address</label>
+        <input id="backend-input" type="url" value="http://127.0.0.1:8000" autocomplete="url">
+        <label for="token-input">API Token</label>
+        <input id="token-input" type="password" value="dev-local-token" autocomplete="off">
+        <div class="button-row">
+          <button id="save-settings-btn" type="button" class="btn-primary">Save</button>
+          <button id="reset-settings-btn" type="button" class="btn-secondary">Reset</button>
+        </div>
+      </div>
 
-      <section>
-        <h2>Human review</h2>
-        <p class="muted">Correct the suggested type or filename, or approve the current suggestion. Approval writes the result back to Drive when enabled for its source.</p>
-        <div id="review-items" class="list"></div>
-      </section>
+      <!-- Main Container for the 3 States -->
+      <div class="content-scroll">
 
-      <section>
-        <h2>Drive naming and vocabulary</h2>
-        <p class="muted">These settings affect future scans and Drive syncs. Leave the template blank to use the built-in template. Add one custom keyword per line.</p>
-        <label for="custom-document-type">Document type</label>
-        <select id="custom-document-type"></select>
-        <label for="filename-template">Filename template</label>
-        <input id="filename-template" type="text" maxlength="200" placeholder="PAN_{pan_number}">
-        <p class="muted">Use fields supported by this document type, for example <code>MarkSheet_{student_name}_{examination}_{year}</code>.</p>
-        <label for="custom-keywords">Additional classifier keywords</label>
-        <textarea id="custom-keywords" rows="5" maxlength="5000" placeholder="One phrase per line"></textarea>
-        <button id="save-document-settings" type="button">Save naming and vocabulary</button>
-      </section>
+        <!-- STATE 1: NOT CONNECTED -->
+        <section id="state-not-connected" class="state-view" hidden>
+          <!-- 1A: Backend Not Running -->
+          <div id="backend-offline-card" class="card card-warning" hidden>
+            <div class="card-icon-header">
+              <span class="state-icon warning-icon">⚠️</span>
+              <div>
+                <h2>DocVault is not running</h2>
+                <p class="muted">DocVault organizes your files locally for complete privacy. Start the desktop app to begin.</p>
+              </div>
+            </div>
+            <div class="code-box">
+              <code>python run.py</code>
+              <button id="copy-command-btn" class="btn-mini" title="Copy command">Copy</button>
+            </div>
+            <button id="btn-check-backend" class="btn-primary primary-action-btn" type="button">
+              Check Connection
+            </button>
+          </div>
 
-      <details>
-        <summary>Clip a web page instead</summary>
-        <div id="page-title" class="page-title">Current page not loaded</div>
-        <button id="clip" type="button">Save current page to library</button>
-      </details>
-      <p id="status" role="status" aria-live="polite"></p>
-      <p class="privacy">The extension talks only to DocVault on this computer. Drive OAuth is handled by DocVault; your Google token is not stored in Chrome.</p>
+          <!-- 1B: Drive Not Connected (Backend Online) -->
+          <div id="drive-not-connected-card" class="card card-info" hidden>
+            <div class="card-icon-header">
+              <span class="state-icon drive-icon">📁</span>
+              <div>
+                <h2>Connect Google Drive</h2>
+                <p class="muted">Connect your Google account to organize personal and identity documents securely on this computer.</p>
+              </div>
+            </div>
+            <div class="privacy-notice">
+              <span class="notice-icon">🔒</span>
+              <p>Private & secure: Only folders you select are accessed. Drive files remain unchanged unless you turn on organizing.</p>
+            </div>
+            <button id="btn-connect-drive" class="btn-primary primary-action-btn" type="button">
+              Connect Google Drive
+            </button>
+          </div>
+        </section>
+
+        <!-- STATE 2: CONNECTED -->
+        <section id="state-connected" class="state-view" hidden>
+          <!-- Active Folder Picker -->
+          <div class="card folder-picker-card">
+            <div class="section-title-row">
+              <h3>Watched Drive Folder</h3>
+              <button id="btn-refresh-folders" class="btn-text-action" title="Refresh folder list">Refresh</button>
+            </div>
+
+            <!-- Auto-detect active Drive tab alert -->
+            <div id="active-tab-folder-box" class="active-tab-box" hidden>
+              <div class="active-tab-info">
+                <span class="folder-chip">Current Tab</span>
+                <span id="active-tab-folder-name" class="folder-detected-name">Documents</span>
+              </div>
+              <button id="btn-use-active-tab" class="btn-mini btn-highlight" type="button">Use This Folder</button>
+            </div>
+
+            <!-- Folder Select Dropdown -->
+            <label for="folder-dropdown" class="sr-only">Choose Folder</label>
+            <select id="folder-dropdown">
+              <option value="">Choose a folder from Google Drive...</option>
+            </select>
+
+            <!-- Manual Folder Entry (Fallback) -->
+            <details class="manual-folder-details">
+              <summary>Enter folder link or ID manually</summary>
+              <input id="manual-folder-input" type="text" placeholder="https://drive.google.com/drive/folders/...">
+              <button id="btn-apply-manual-folder" type="button" class="btn-secondary btn-small">Apply Folder</button>
+            </details>
+
+            <!-- Folder Options & Write-Back Confirmation -->
+            <div class="folder-options">
+              <label class="check-label">
+                <input id="chk-recursive" type="checkbox" checked>
+                <span>Include subfolders</span>
+              </label>
+
+              <label class="check-label writeback-label">
+                <input id="chk-writeback" type="checkbox">
+                <span>Organize files in Drive (rename and sort into folders)</span>
+              </label>
+
+              <div id="writeback-warning" class="writeback-warning-box" hidden>
+                <strong>⚠️ Organization Notice:</strong>
+                <p>When enabled, DocVault will rename documents and move them into category subfolders in this Drive folder. Leave unchecked for read-only sync.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Summary & Metrics Card -->
+          <div class="card metrics-card">
+            <div class="metrics-header">
+              <h3>Sync Status</h3>
+              <span id="last-sync-time" class="muted">Never synced</span>
+            </div>
+
+            <div class="metrics-grid">
+              <div class="metric-tile metric-filed">
+                <span id="metric-filed-count" class="metric-number">0</span>
+                <span class="metric-label">Filed</span>
+              </div>
+              <div class="metric-tile metric-review">
+                <span id="metric-review-count" class="metric-number">0</span>
+                <span class="metric-label">Needs Review</span>
+              </div>
+              <div class="metric-tile metric-failed">
+                <span id="metric-failed-count" class="metric-number">0</span>
+                <span class="metric-label">Failed</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Primary Button for Connected State -->
+          <button id="btn-sync-now" class="btn-primary primary-action-btn" type="button">
+            Sync Documents Now
+          </button>
+        </section>
+
+        <!-- STATE 3: SYNCING OR DONE -->
+        <section id="state-syncing-done" class="state-view" hidden>
+          <!-- Active Syncing View -->
+          <div id="sync-in-progress-card" class="card card-syncing" hidden>
+            <div class="sync-header">
+              <div class="spinner"></div>
+              <div>
+                <h2>Syncing Documents</h2>
+                <p id="sync-file-progress" class="muted">Connecting to Google Drive...</p>
+              </div>
+            </div>
+            <div class="progress-bar-container">
+              <div id="sync-progress-bar" class="progress-bar-fill indeterminate"></div>
+            </div>
+            <button id="btn-refresh-progress" class="btn-primary primary-action-btn" type="button">
+              Refresh Progress
+            </button>
+          </div>
+
+          <!-- Sync Complete / Done View -->
+          <div id="sync-done-card" class="card card-done" hidden>
+            <div class="done-header">
+              <span class="state-icon done-icon">✅</span>
+              <div>
+                <h2>Sync Complete</h2>
+                <p class="muted">All documents processed and categorized.</p>
+              </div>
+            </div>
+
+            <div class="metrics-grid">
+              <div class="metric-tile metric-filed">
+                <span id="done-filed-count" class="metric-number">0</span>
+                <span class="metric-label">Filed</span>
+              </div>
+              <div class="metric-tile metric-review">
+                <span id="done-review-count" class="metric-number">0</span>
+                <span class="metric-label">Needs Review</span>
+              </div>
+              <div class="metric-tile metric-failed">
+                <span id="done-failed-count" class="metric-number">0</span>
+                <span class="metric-label">Failed</span>
+              </div>
+            </div>
+
+            <button id="btn-sync-again" class="btn-primary primary-action-btn" type="button">
+              Sync Again
+            </button>
+          </div>
+        </section>
+
+        <!-- RECENT DOCUMENTS LIST (Requirement 4) -->
+        <section id="recent-documents-section" class="recent-documents-section">
+          <div class="section-title-row">
+            <h3>Recent Documents</h3>
+            <span id="recent-count" class="muted"></span>
+          </div>
+
+          <div id="recent-files-list" class="recent-files-list">
+            <p class="muted empty-placeholder">No documents synced yet. Connect and sync to see files here.</p>
+          </div>
+        </section>
+
+      </div>
+
+      <!-- Global Status Toast -->
+      <footer class="app-footer">
+        <p id="status-toast" class="status-toast" role="status" aria-live="polite"></p>
+      </footer>
     </main>
+
     <script src="popup.js"></script>
   </body>
 </html>

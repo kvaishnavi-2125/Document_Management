@@ -12,6 +12,7 @@ from docvault.agent.api import routes_drive
 from docvault.agent.api import routes_email
 from docvault.agent.api import routes_assistant
 from docvault.agent.api.main import app
+from docvault.agent.core.config import get_settings
 from docvault.agent.core.database import get_connection
 from docvault.agent.core.watched_folders import add_watched_folder, remove_watched_folder
 
@@ -21,6 +22,127 @@ def test_api_health_and_auth():
     assert client.get("/api/health").status_code == 200
     assert client.get("/api/status").status_code == 401
     assert client.get("/api/status", headers={"X-API-Token": "dev-local-token"}).status_code == 200
+
+
+def test_local_document_clients_can_request_local_only_results(tmp_path):
+    headers = {"X-API-Token": "dev-local-token"}
+    local_hash = f"local-only-local-{tmp_path}"
+    drive_hash = f"local-only-drive-{tmp_path}"
+    with get_connection() as conn:
+        local_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,
+                document_type,status
+            ) VALUES (?,?,?,?,?,?,?)
+            """,
+            ("local.txt", "local.txt", str(tmp_path / "local.txt"),
+             str(tmp_path / "local.txt"), local_hash, "passport", "needs_review"),
+        ).lastrowid
+        drive_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,
+                document_type,status
+            ) VALUES (?,?,?,?,?,?,?)
+            """,
+            ("drive.txt", "drive.txt", str(tmp_path / "drive.txt"),
+             str(tmp_path / "drive.txt"), drive_hash, "passport", "needs_review"),
+        ).lastrowid
+        drive_import_path = get_settings().data_dir / "drive_imports" / "7.jpg"
+        in_flight_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,
+                document_type,status
+            ) VALUES (?,?,?,?,?,?,?)
+            """,
+            ("7.jpg", "7.jpg", str(drive_import_path), str(drive_import_path),
+             f"local-only-inflight-{tmp_path}", "passport", "processing"),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO drive_files(drive_file_id,document_id,name,status)
+            VALUES (?,?,?,'processed')
+            """,
+            (f"local-only-drive-{tmp_path}", drive_id, "drive.txt"),
+        )
+        conn.execute(
+            """
+            INSERT INTO drive_files(drive_file_id,name,status)
+            VALUES (?,'7.jpg','processing')
+            """,
+            (f"local-only-inflight-{tmp_path}",),
+        )
+
+    try:
+        client = TestClient(app)
+        documents = client.get(
+            "/api/documents?local_only=true", headers=headers
+        )
+        reviews = client.get("/api/review?local_only=true", headers=headers)
+        search = client.get("/api/search?local_only=true", headers=headers)
+        categories = client.get("/api/categories?local_only=true", headers=headers)
+        activity = client.get("/api/activity?local_only=true", headers=headers)
+        expiry = client.get("/api/expiry?local_only=true", headers=headers)
+        reminders = client.get(
+            "/api/reminders?local_only=true", headers=headers
+        )
+        metadata = client.get(
+            "/api/export/documents.csv?local_only=true", headers=headers
+        )
+        processing_approval = client.post(
+            f"/api/review/{in_flight_id}/approve", headers=headers, json={}
+        )
+        assert all(
+            response.status_code == 200
+            for response in (
+                documents,
+                reviews,
+                search,
+                categories,
+                activity,
+                expiry,
+                reminders,
+                metadata,
+            )
+        )
+        assert processing_approval.status_code == 409
+        assert local_id in {item["id"] for item in documents.json()["documents"]}
+        assert drive_id not in {item["id"] for item in documents.json()["documents"]}
+        assert in_flight_id not in {
+            item["id"] for item in documents.json()["documents"]
+        }
+        assert documents.json()["total"] >= 1
+        assert local_id in {item["id"] for item in reviews.json()["items"]}
+        assert drive_id not in {item["id"] for item in reviews.json()["items"]}
+        assert in_flight_id not in {item["id"] for item in reviews.json()["items"]}
+        assert local_id in {item["id"] for item in search.json()["results"]}
+        assert drive_id not in {item["id"] for item in search.json()["results"]}
+        assert in_flight_id not in {item["id"] for item in search.json()["results"]}
+    finally:
+        with get_connection() as conn:
+            conn.execute(
+                "DELETE FROM drive_files WHERE drive_file_id=?",
+                (f"local-only-drive-{tmp_path}",),
+            )
+            conn.execute(
+                "DELETE FROM drive_files WHERE drive_file_id=?",
+                (f"local-only-inflight-{tmp_path}",),
+            )
+            conn.executemany(
+                "DELETE FROM documents WHERE id=?",
+                [(local_id,), (drive_id,), (in_flight_id,)],
+            )
+
+
+def test_document_settings_have_a_shared_local_client_route():
+    response = TestClient(app).get(
+        "/api/document-settings",
+        headers={"X-API-Token": "dev-local-token"},
+    )
+    assert response.status_code == 200
+    assert isinstance(response.json()["document_types"], list)
 
 
 def test_chrome_extension_api_preflight_is_limited_to_extension_origins():
@@ -670,7 +792,7 @@ def test_upload_passes_confirmed_filename_and_destination(monkeypatch, tmp_path)
         headers={"X-API-Token": "dev-local-token"},
         data={
             "filename": "My_Travel.txt",
-            "document_type": "travel",
+            "document_type": "travel_document",
             "human_confirmed": "true",
             "destination_path": str(tmp_path),
         },
@@ -682,7 +804,8 @@ def test_upload_passes_confirmed_filename_and_destination(monkeypatch, tmp_path)
     assert observed["path"] == source
     assert observed["overrides"] == {
         "filename_override": "My_Travel.txt",
-        "document_type_override": "travel",
+        "folder_override": None,
+        "document_type_override": "travel_document",
         "human_confirmed": True,
         "destination_path_override": tmp_path,
     }
@@ -803,3 +926,249 @@ def test_aadhaar_source_preview_is_masked_until_audited_reveal(tmp_path):
     finally:
         with get_connection() as conn:
             conn.execute("DELETE FROM documents WHERE id=?", (document_id,))
+
+
+def test_assistant_local_scope_answers_inventory_and_fields(tmp_path):
+    headers = {"X-API-Token": "dev-local-token"}
+    with get_connection() as conn:
+        doc_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,
+                document_type,status
+            ) VALUES (?,?,?,?,?,?,?)
+            """,
+            ("pan_card.jpg", "PAN_Vaishnavi_ABCDE1234F.jpg", str(tmp_path / "pan.jpg"),
+             str(tmp_path / "pan.jpg"), f"local-assistant-{tmp_path}", "pan_card", "needs_review"),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO fields(document_id, field_name, field_value, confidence, validated)
+            VALUES (?, ?, ?, 0.95, 1)
+            """,
+            (doc_id, "pan_number", "ABCDE1234F"),
+        )
+
+    try:
+        client = TestClient(app)
+        # Inventory across local vault
+        inv_res = client.post(
+            "/api/assistant/chat",
+            headers=headers,
+            json={"question": "How many documents do I have?", "include_local": True},
+        )
+        assert inv_res.status_code == 200
+        assert "DocVault has indexed" in inv_res.json()["answer"]
+
+        # Field lookup across local vault
+        field_res = client.post(
+            "/api/assistant/chat",
+            headers=headers,
+            json={"question": "What is my PAN number?", "include_local": True},
+        )
+        assert field_res.status_code == 200
+        assert "ABCDE1234F" in field_res.json()["answer"]
+
+        # Review queue query
+        rev_res = client.post(
+            "/api/assistant/chat",
+            headers=headers,
+            json={"question": "Do I have documents needing review?", "include_local": True},
+        )
+        assert rev_res.status_code == 200
+        assert "waiting for your review" in rev_res.json()["answer"]
+    finally:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM fields WHERE document_id=?", (doc_id,))
+            conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))
+
+
+def test_phase3_differentiating_features(tmp_path, monkeypatch):
+    import hashlib
+    headers = {"X-API-Token": "dev-local-token"}
+
+    # 1. Create synthetic test document
+    doc_file = tmp_path / "aadhaar_test.pdf"
+    import fitz
+    pdf = fitz.open()
+    page = pdf.new_page(width=400, height=300)
+    page.insert_text(fitz.Point(50, 50), "GOVERNMENT OF INDIA\nName: Vaishnavi Kadam\nDOB: 15/08/2001\nAadhaar: 1234 5678 9012")
+    pdf.save(doc_file)
+    pdf.close()
+
+    sha256_hash = hashlib.sha256(doc_file.read_bytes()).hexdigest()
+
+    with get_connection() as conn:
+        doc_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,
+                document_type,status,classification_confidence,decision,size_class
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            ("aadhaar_test.pdf", "aadhaar_test.pdf", str(doc_file), str(doc_file),
+             sha256_hash, "aadhaar_card", "processed", 0.96, "GREEN", "ID-1"),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO fields(document_id, field_name, field_value, confidence, validated)
+            VALUES (?, 'name', 'Vaishnavi Kadam', 0.95, 1),
+                   (?, 'dob', '15/08/2001', 0.95, 1),
+                   (?, 'aadhaar_number', '1234 5678 9012', 0.98, 1)
+            """,
+            (doc_id, doc_id, doc_id),
+        )
+
+        # Insert second document with minor spelling variation for consistency audit
+        pan_file = tmp_path / "pan_test.pdf"
+        pan_pdf = fitz.open()
+        p_page = pan_pdf.new_page(width=400, height=250)
+        p_page.insert_text(fitz.Point(40, 40), "INCOME TAX DEPARTMENT\nName: Vaishnavi R Kadam\nDOB: 15/08/2001\nPAN: ABCDE1234F")
+        pan_pdf.save(pan_file)
+        pan_pdf.close()
+        pan_hash = hashlib.sha256(pan_file.read_bytes()).hexdigest()
+
+        pan_doc_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,
+                document_type,status,classification_confidence,decision,size_class
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            ("pan_test.pdf", "pan_test.pdf", str(pan_file), str(pan_file),
+             pan_hash, "pan_card", "processed", 0.98, "GREEN", "ID-1"),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO fields(document_id, field_name, field_value, confidence, validated)
+            VALUES (?, 'name', 'Vaishnavi R Kadam', 0.95, 1),
+                   (?, 'dob', '15/08/2001', 0.95, 1),
+                   (?, 'pan_number', 'ABCDE1234F', 0.98, 1)
+            """,
+            (pan_doc_id, pan_doc_id, pan_doc_id),
+        )
+
+    try:
+        client = TestClient(app)
+
+        # Feature 1: Print with QR code & Verify Printed Copy
+        print_res = client.post(f"/api/documents/{doc_id}/print?download=true", headers=headers)
+        assert print_res.status_code == 200
+        printed_pdf_bytes = print_res.content
+        assert len(printed_pdf_bytes) > 0
+
+        # Save print copy and verify it
+        printed_path = tmp_path / "printed_copy.pdf"
+        printed_path.write_bytes(printed_pdf_bytes)
+        with open(printed_path, "rb") as f:
+            verify_res = client.post(
+                "/api/documents/verify-printed-copy",
+                headers=headers,
+                files={"file": ("printed_copy.pdf", f, "application/pdf")},
+            )
+        assert verify_res.status_code == 200
+        verify_data = verify_res.json()
+        assert verify_data["verified"] is True
+        assert verify_data["document_id"] == doc_id
+        assert verify_data["status"] == "verified"
+
+        # Feature 2: Purpose-stamped masked share
+        share_res = client.post(
+            f"/api/documents/{doc_id}/purpose-share",
+            headers=headers,
+            json={"purpose": "HDFC Home Loan KYC"},
+        )
+        assert share_res.status_code == 200
+        assert share_res.headers["content-type"] == "application/pdf"
+        assert len(share_res.content) > 0
+
+        # Feature 3: Cross-document consistency check
+        audit_res = client.get("/api/insights/consistency", headers=headers)
+        assert audit_res.status_code == 200
+        audit_data = audit_res.json()
+        assert audit_data["audited_documents"] >= 2
+        # Should flag the minor spelling variation between Vaishnavi Kadam and Vaishnavi R Kadam
+        assert any(
+            "Name spelling variation" in d.get("field", "")
+            for d in audit_data["discrepancies"]
+        )
+
+        # Feature 4: Application checklists and bundle generator
+        checklists_res = client.get("/api/bundles/checklists", headers=headers)
+        assert checklists_res.status_code == 200
+        assert len(checklists_res.json()["checklists"]) >= 3
+
+        check_res = client.get("/api/bundles/home_loan/check", headers=headers)
+        assert check_res.status_code == 200
+        bundle_info = check_res.json()
+        assert bundle_info["readiness_percentage"] > 0
+
+        export_res = client.post("/api/bundles/home_loan/export", headers=headers)
+        assert export_res.status_code == 200
+        assert export_res.headers["content-type"] == "application/pdf"
+        assert len(export_res.content) > 0
+
+        # Feature 5: Patent spec ¶71 unindexed folder reminder
+        unindexed_res = client.get("/api/reminders/unindexed", headers=headers)
+        assert unindexed_res.status_code == 200
+        assert "patent_reference" in unindexed_res.json()
+        assert "Patent Spec ¶71" in unindexed_res.json()["patent_reference"]
+
+    finally:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM fields WHERE document_id IN (?,?)", (doc_id, pan_doc_id))
+            conn.execute("DELETE FROM documents WHERE id IN (?,?)", (doc_id, pan_doc_id))
+
+
+
+
+
+def test_document_provenance_and_open_folder(tmp_path, monkeypatch):
+    headers = {"X-API-Token": "dev-local-token"}
+    dummy_file = tmp_path / "sample.pdf"
+    dummy_file.write_bytes(b"%PDF-1.4 test")
+
+    with get_connection() as conn:
+        doc_id = conn.execute(
+            """
+            INSERT INTO documents(
+                original_filename,current_filename,original_path,current_path,sha256,
+                document_type,status,classification_confidence,decision,evidence_json,
+                size_class,size_width_mm,size_height_mm
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            ("sample.pdf", "sample.pdf", str(dummy_file), str(dummy_file),
+             f"prov-test-{tmp_path}", "pan_card", "processed", 0.95, "GREEN",
+             '["keyword: income tax", "size: 85.6x54.0mm"]', "ID-1", 85.6, 54.0),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO fields(document_id, field_name, field_value, confidence, validated)
+            VALUES (?, ?, ?, 0.98, 1)
+            """,
+            (doc_id, "pan_number", "ABCDE1234F"),
+        )
+
+    try:
+        client = TestClient(app)
+        # Test provenance endpoint
+        prov_res = client.get(f"/api/documents/{doc_id}/provenance", headers=headers)
+        assert prov_res.status_code == 200
+        data = prov_res.json()
+        assert data["document_id"] == doc_id
+        assert data["confidence_level"] == "High"
+        assert data["confidence_percentage"] == "95%"
+        assert data["physical_size"]["size_class"] == "ID-1"
+        assert len(data["evidence"]) == 2
+        assert data["fields"][0]["field_name"] == "pan_number"
+
+        # Test open-folder endpoint with mocked subprocess
+        import subprocess
+        monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: None)
+        folder_res = client.post(f"/api/documents/{doc_id}/open-folder", headers=headers)
+        assert folder_res.status_code == 200
+        assert folder_res.json()["status"] == "opened"
+    finally:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM fields WHERE document_id=?", (doc_id,))
+            conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))

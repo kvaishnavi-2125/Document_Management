@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import uvicorn
 from watchdog.observers import Observer
@@ -17,11 +18,13 @@ from docvault.agent.watcher.folder_watcher import scan_existing_files, start_wat
 
 logger = get_logger(__name__)
 CURRENT_RUNTIME: AgentRuntime | None = None
+RuntimeMode = Literal["both", "local", "drive"]
 
 
 @dataclass
 class AgentRuntime:
     start_api: bool = True
+    mode: RuntimeMode = "both"
     job_queue: JobQueue = field(default_factory=JobQueue)
     stop_event: threading.Event = field(default_factory=threading.Event)
     worker: Worker | None = None
@@ -35,13 +38,15 @@ class AgentRuntime:
         CURRENT_RUNTIME = self
         configure_logging()
         init_db()
-        self.worker = Worker(self.job_queue, self.stop_event)
-        self.worker.start()
-        self.reload_watchers()
-        self.drive_thread = threading.Thread(target=self._run_drive_sync, daemon=True)
-        self.drive_thread.start()
-        self.notifications_thread = threading.Thread(target=self._run_notifications, daemon=True)
-        self.notifications_thread.start()
+        if self.mode != "drive":
+            self.worker = Worker(self.job_queue, self.stop_event)
+            self.worker.start()
+            self.reload_watchers()
+        if self.mode != "local":
+            self.drive_thread = threading.Thread(target=self._run_drive_sync, daemon=True)
+            self.drive_thread.start()
+            self.notifications_thread = threading.Thread(target=self._run_notifications, daemon=True)
+            self.notifications_thread.start()
         if self.start_api:
             self.api_thread = threading.Thread(target=self._run_api, daemon=True)
             self.api_thread.start()
@@ -51,6 +56,8 @@ class AgentRuntime:
             observer.stop()
             observer.join(timeout=5)
         self.observers = []
+        if self.mode == "drive":
+            return
         total = 0
         for folder, recursive in load_watch_targets():
             observer = start_watcher(folder, self.job_queue, recursive=recursive)
@@ -116,8 +123,8 @@ class AgentRuntime:
                     logger.exception("IMAP intake polling failed", extra={"event": "email_intake_failed", "document_id": "-"})
 
 
-def run_agent_forever() -> None:
-    runtime = AgentRuntime(start_api=True)
+def run_agent_forever(mode: RuntimeMode = "both") -> None:
+    runtime = AgentRuntime(start_api=True, mode=mode)
     runtime.start()
     try:
         while True:
