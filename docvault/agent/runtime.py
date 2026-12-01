@@ -96,11 +96,20 @@ class AgentRuntime:
                 logger.warning("Google Drive sync skipped: %s", exc, extra={"event": "drive_sync_skipped", "document_id": "-"})
 
     def _run_notifications(self) -> None:
+        from docvault.agent.api.routes_tools import create_expiry_reminders
         from docvault.agent.email_service import load_email_settings, poll_imap_intake, process_email_outbox
         from docvault.agent.notifications import deliver_due_reminders, deliver_weekly_digest
 
         seconds_since_imap = 300
+        seconds_since_expiry = 300
         while not self.stop_event.wait(60):
+            seconds_since_expiry += 60
+            if seconds_since_expiry >= 300:
+                seconds_since_expiry = 0
+                try:
+                    create_expiry_reminders(local_only=False)
+                except Exception:
+                    logger.exception("Expiry reminder generation failed", extra={"event": "expiry_check_failed", "document_id": "-"})
             try:
                 deliver_due_reminders()
             except Exception:

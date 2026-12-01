@@ -1,12 +1,44 @@
-.venv*/
-__pycache__/
-*.pyc
-logs/
-.pytest_tmp/
+# =============================================================================
+# DocVault - Git Ignore Configuration
+# Cleaned for Academic & Professional Codebase Presentation
+# =============================================================================
 
-# Secrets and credentials
+# Python & Virtual Environments
+.venv*/
+venv*/
+env*/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Testing & Logs
+.pytest_cache/
+.pytest_tmp/
+.coverage
+htmlcov/
+logs/
+*.log
+
+# Secrets, Credentials & Local Tokens
 .env
 .env.*
+!.env.example
 *.dpapi
 *credential*.json
 *token*.json
@@ -14,11 +46,56 @@ config/google_credentials.json
 config/*_credentials.json
 data/database/google_drive_token.json
 
-# Ignore all user documents, databases, and runtime data
+# Local Runtime Data & Databases
 data/*
 !data/samples/
 !data/database/
 data/database/*
 !data/database/.gitkeep
-!data/database/watched_folders.json
+data/database/*.json
+data/database/*.db*
+data/inbox/*
+data/organized/*
+data/review/*
+data/scans/*
+data/print_jobs/*
+data/drive_imports/*
+data/synthetic_dataset/*
 !data/samples/**
+
+# Local Build Outputs & Raw Screenshots (25+ MB media artifacts)
+Outputs/
+chrome_popup.png
+frontend_flutter/test_capture.png
+
+# Personal & Non-Core Generation Scripts (Resumes, Report Updaters)
+scripts/generate_resume_*.py
+scripts/format_pccoe_capstone_report.py
+scripts/update_capstone_report_v2.py
+scripts/extract_latex.py
+scripts/find_placeholders.py
+scripts/capture_live_proof_screenshots.py
+scripts/render_poster_media.py
+update_report.py
+
+# Word & Backup Project Report Documents (Not Core Software Program)
+*.docx
+*.doc
+*.bak
+*.tmp
+docvault_original_user_latex.tex
+
+# IDE & Editor Artifacts
+.vscode/*
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+
+# Operating System Files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store

@@ -218,7 +218,7 @@ def sync_drive_sources() -> dict[str, Any]:
 def queue_drive_sync() -> dict[str, Any]:
     init_db()
     with get_connection() as conn:
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE drive_sources
             SET sync_status='queued',sync_total=0,sync_processed=0,
@@ -226,12 +226,15 @@ def queue_drive_sync() -> dict[str, Any]:
             WHERE status='enabled' AND sync_status NOT IN ('queued','running')
             """
         )
+        updated_count = cursor.rowcount
         sources = conn.execute(
             "SELECT * FROM drive_sources WHERE status!='removed' ORDER BY added_at DESC"
         ).fetchall()
     mapped_sources = [row_to_dict(row) or {} for row in sources]
     if not mapped_sources:
         sync_status = "no_sources"
+    elif updated_count > 0:
+        sync_status = "queued"
     elif any(source["sync_status"] in {"queued", "running"} for source in mapped_sources):
         sync_status = "already_running"
     else:
@@ -250,6 +253,7 @@ def _sync_drive_sources_locked() -> dict[str, Any]:
     try:
         service = _service()
     except Exception as exc:
+        logger.warning("Google Drive sync aborted: %s", exc)
         with get_connection() as conn:
             conn.execute(
                 """
@@ -259,7 +263,10 @@ def _sync_drive_sources_locked() -> dict[str, Any]:
                 """,
                 (str(exc)[:500],),
             )
-        raise
+        summary["status"] = "failed"
+        summary["error"] = str(exc)
+        summary["sources"] = list_drive_sources()
+        return summary
     for source in sources:
         result = _sync_source(service, row_to_dict(source) or {})
         summary["seen"] += result["seen"]
@@ -955,14 +962,32 @@ def _service():
     if not credentials.has_scopes(SCOPES):
         raise RuntimeError("Google Drive permissions changed; reconnect Drive to grant write-back access.")
     if credentials.expired and credentials.refresh_token:
-        credentials.refresh(Request())
-        store_protected_file(
-            token_path(),
-            credentials.to_json().encode("utf-8"),
-            "Google Drive OAuth token",
-        )
+        try:
+            credentials.refresh(Request())
+            store_protected_file(
+                token_path(),
+                credentials.to_json().encode("utf-8"),
+                "Google Drive OAuth token",
+            )
+        except Exception as exc:
+            logger.warning("Google Drive token refresh failed: %s", exc)
+            token_p = token_path()
+            if token_p.exists():
+                try:
+                    token_p.unlink()
+                except OSError:
+                    pass
+            raise RuntimeError(
+                f"Google Drive authorization expired or revoked ({exc}). Please reconnect Google Drive in the app."
+            ) from exc
     if not credentials.valid:
-        raise RuntimeError("Google Drive token is invalid. Connect again.")
+        token_p = token_path()
+        if token_p.exists():
+            try:
+                token_p.unlink()
+            except OSError:
+                pass
+        raise RuntimeError("Google Drive token is invalid. Please reconnect Google Drive in the app.")
     return build("drive", "v3", credentials=credentials, cache_discovery=False)
 
 

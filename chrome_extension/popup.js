@@ -259,13 +259,18 @@ async function retryFile(driveFileId, filename) {
 // 5. Open document in desktop app / Windows Explorer
 async function openDocument(documentId, filename) {
   showToast(`Opening ${filename || 'document'}...`);
+  const { backend, token } = await getStoredSettings();
   try {
-    await api(`/api/documents/${documentId}/open-folder`, { method: "POST" });
-    showToast(`Opened folder containing ${filename}.`, "success");
+    const res = await api(`/api/documents/${documentId}/open-folder`, { method: "POST" });
+    if (res && res.status === "opened_drive") {
+      showToast("Opened Drive folder in browser.", "success");
+    } else {
+      showToast(`Opened folder containing ${filename || 'document'}.`, "success");
+    }
   } catch (_) {
     // If open-folder is not available, open preview in new tab
-    const { backend } = await getStoredSettings();
-    chrome.tabs.create({ url: `${backend}/api/documents/${documentId}/preview` });
+    const tokenParam = token ? `?token=${encodeURIComponent(token)}` : "";
+    chrome.tabs.create({ url: `${backend}/api/documents/${documentId}/preview${tokenParam}` });
   }
 }
 

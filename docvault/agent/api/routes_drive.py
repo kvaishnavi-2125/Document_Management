@@ -279,7 +279,7 @@ def remove_source(payload: DriveSourceRemovePayload):
 def sync(background_tasks: BackgroundTasks):
     try:
         result = queue_drive_sync()
-        if result["status"] == "queued":
+        if result["status"] in {"queued", "already_running"}:
             background_tasks.add_task(sync_drive_sources)
         return result
     except Exception as exc:  # noqa: BLE001

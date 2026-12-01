@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import math
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +18,15 @@ def create_purpose_masked_copy(
     destination: Path,
     purpose: str,
     aadhaar_number: str | None = None,
+    document_id: int | None = None,
+    sha256: str | None = None,
 ) -> Path:
     """
     Creates an export copy of an identity document with:
     1. Aadhaar number masked except the last 4 digits (XXXX-XXXX-1234).
     2. A prominent purpose watermark: "FOR <PURPOSE> ONLY — <DATE>".
     3. A compliance banner at the top.
+    4. An authenticated QR verification mark linked to source SHA-256 and HMAC.
     """
     if source.suffix.lower() not in PRINTABLE_EXTENSIONS:
         raise ValueError("Purpose share supports PDF and image documents")
@@ -94,6 +98,38 @@ def create_purpose_masked_copy(
                 stroke_opacity=0.45,
                 fill_opacity=0.45,
             )
+
+            # 4. Add Authenticated Verification Stamp & QR Code (if document_id & sha256 provided)
+            if document_id is not None and sha256:
+                try:
+                    from docvault.agent.pipeline.printing import (
+                        create_qr_code_image,
+                        generate_document_hmac,
+                    )
+                    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    signature = generate_document_hmac(document_id, sha256, timestamp)
+                    qr_payload = f"DOCVAULT|PURPOSE|{document_id}|{sha256[:16]}|{purpose[:20]}|{signature}"
+                    qr_img = create_qr_code_image(qr_payload, size=120)
+                    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as qr_temp:
+                        qr_img.save(qr_temp, format="PNG")
+                        qr_temp.flush()
+                        qr_temp_name = qr_temp.name
+                    qr_path = Path(qr_temp_name)
+                    try:
+                        qr_size = 38.0
+                        qr_rect = fitz.Rect(rect.width - qr_size - 10, rect.height - qr_size - 8, rect.width - 10, rect.height - 8)
+                        page.insert_image(qr_rect, filename=str(qr_path), overlay=True)
+                        page.insert_textbox(
+                            fitz.Rect(10, rect.height - 18, rect.width - qr_size - 14, rect.height - 4),
+                            f"DocVault Authenticated Purpose-Share • Doc #{document_id} • SHA-256: {sha256[:16]}… • Scan QR to verify",
+                            fontsize=6.5,
+                            fontname="helv",
+                            color=(0.35, 0.35, 0.35),
+                        )
+                    finally:
+                        qr_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
         doc.save(destination, garbage=4, deflate=True)
     finally:

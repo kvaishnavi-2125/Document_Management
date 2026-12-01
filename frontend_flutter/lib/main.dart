@@ -248,6 +248,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool searchApplied = false;
   List<dynamic> documentSettings = [];
   bool showFilters = false;
+  bool isGridView = true;
+  String selectedCategoryFolder = 'all';
   String searchTag = '';
   String searchSize = '';
   String searchFileType = '';
@@ -1652,7 +1654,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(height: 10),
                 Text('Type: ${result['document_type'] ?? 'Needs review'}'),
                 Text('Filing: ${_documentStatusLabel(processingStatus)}'),
-                Text('Classification confidence: ${confidence.round()}%'),
+                Text('Match quality: ${confidence >= 85 ? "Verified Match" : confidence >= 70 ? "Probable Match" : "Review Recommended"}'),
                 Text('Measured page/card: $sizeText'),
                 Text('Scanner: ${result['dpi']} DPI'),
                 const SizedBox(height: 8),
@@ -1972,7 +1974,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         shape: BoxShape.circle,
                       ),
                       child: const Icon(
-                        Icons.smart_toy_rounded,
+                        Icons.manage_search_rounded,
                         color: Color(0xFF2C8178),
                         size: 23,
                       ),
@@ -2017,7 +2019,7 @@ class _HomeScreenState extends State<HomeScreen> {
             color: const Color(0xFF2C8178),
             child: Row(
               children: [
-                const Icon(Icons.smart_toy_rounded, color: Colors.white),
+                const Icon(Icons.manage_search_rounded, color: Colors.white),
                 const SizedBox(width: 9),
                 const Expanded(
                   child: Column(
@@ -2391,7 +2393,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       const SizedBox(height: 16),
                       Text(
-                        'Automatic classifier confidence: ${(((classification['confidence'] as num?)?.toDouble() ?? 0) * 100).round()}%',
+                        'Match quality: ${((classification['confidence'] as num?)?.toDouble() ?? 0) >= 0.85 ? "Verified Match" : "Review Recommended"}',
                         style: const TextStyle(
                           color: Color(0xFF64748B),
                           fontSize: 12,
@@ -3296,14 +3298,80 @@ class _HomeScreenState extends State<HomeScreen> {
     return originalPath.split('/').contains('drive_imports');
   }
 
+  bool _matchesCategory(String docType, String category) {
+    if (category == 'all') return true;
+    final dt = docType.toLowerCase();
+    switch (category) {
+      case 'identity':
+        return dt.contains('aadhaar') ||
+            dt.contains('pan') ||
+            dt.contains('passport') ||
+            dt.contains('licence') ||
+            dt.contains('license') ||
+            dt.contains('voter') ||
+            dt.contains('identity') ||
+            dt.contains('caste') ||
+            dt.contains('domicile');
+      case 'education':
+        return dt.contains('marksheet') ||
+            dt.contains('degree') ||
+            dt.contains('certificate') ||
+            dt.contains('resume') ||
+            dt.contains('college') ||
+            dt.contains('leaving') ||
+            dt.contains('academic') ||
+            dt.contains('education');
+      case 'financial':
+        return dt.contains('bill') ||
+            dt.contains('invoice') ||
+            dt.contains('electricity') ||
+            dt.contains('statement') ||
+            dt.contains('salary') ||
+            dt.contains('tax') ||
+            dt.contains('financial');
+      case 'medical':
+        return dt.contains('medical') ||
+            dt.contains('health') ||
+            dt.contains('hospital') ||
+            dt.contains('insurance') ||
+            dt.contains('prescription');
+      case 'other':
+        return !_matchesCategory(dt, 'identity') &&
+            !_matchesCategory(dt, 'education') &&
+            !_matchesCategory(dt, 'financial') &&
+            !_matchesCategory(dt, 'medical');
+      default:
+        return true;
+    }
+  }
+
+  int _categoryCount(String category) {
+    if (category == 'all') return documents.length;
+    return documents.where((d) {
+      if (d is! Map<String, dynamic>) return false;
+      final dt = (d['document_type'] ?? 'other').toString();
+      return _matchesCategory(dt, category);
+    }).length;
+  }
+
   List<dynamic> get _filteredDocuments {
     final sourceDocuments = searchApplied ? searchResults : documents;
-    if (documentSourceFilter == 'all') return sourceDocuments;
-    return sourceDocuments.where((document) {
-      if (document is! Map<String, dynamic>) return false;
-      final isDrive = _isDriveDocument(document);
-      return documentSourceFilter == 'drive' ? isDrive : !isDrive;
-    }).toList();
+    var filtered = sourceDocuments;
+    if (documentSourceFilter != 'all') {
+      filtered = filtered.where((document) {
+        if (document is! Map<String, dynamic>) return false;
+        final isDrive = _isDriveDocument(document);
+        return documentSourceFilter == 'drive' ? isDrive : !isDrive;
+      }).toList();
+    }
+    if (selectedCategoryFolder != 'all') {
+      filtered = filtered.where((document) {
+        if (document is! Map<String, dynamic>) return false;
+        final dt = (document['document_type'] ?? 'other').toString();
+        return _matchesCategory(dt, selectedCategoryFolder);
+      }).toList();
+    }
+    return filtered;
   }
 
   Widget _processingStatusCard({
@@ -3893,6 +3961,358 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  
+  String _categoryLabel(String id) {
+    switch (id) {
+      case 'identity':
+        return 'Identity Proofs';
+      case 'education':
+        return 'Education & Marksheets';
+      case 'financial':
+        return 'Bills & Finance';
+      case 'medical':
+        return 'Medical & Health';
+      case 'other':
+        return 'Other Files';
+      default:
+        return 'All Items';
+    }
+  }
+
+  Widget _buildCategoryFolderBar() {
+    final categories = [
+      (id: 'all', label: 'All Items', icon: Icons.folder_open_rounded, color: const Color(0xFF475569)),
+      (id: 'identity', label: 'Identity Proofs', icon: Icons.badge_outlined, color: const Color(0xFF0D9488)),
+      (id: 'education', label: 'Education & Marksheets', icon: Icons.school_outlined, color: const Color(0xFF7C3AED)),
+      (id: 'financial', label: 'Bills & Finance', icon: Icons.receipt_long_outlined, color: const Color(0xFFD97706)),
+      (id: 'medical', label: 'Medical & Health', icon: Icons.medical_services_outlined, color: const Color(0xFFE11D48)),
+      (id: 'other', label: 'Other Files', icon: Icons.snippet_folder_outlined, color: const Color(0xFF64748B)),
+    ];
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: categories.map((cat) {
+          final isSelected = selectedCategoryFolder == cat.id;
+          final count = _categoryCount(cat.id);
+          return Padding(
+            padding: const EdgeInsets.only(right: 10),
+            child: Material(
+              color: isSelected ? const Color(0xFFE5F3F0) : Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () => setState(() => selectedCategoryFolder = cat.id),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: isSelected ? const Color(0xFF2C8178) : const Color(0xFFE2E8F0),
+                      width: isSelected ? 1.5 : 1,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(cat.icon, size: 18, color: isSelected ? const Color(0xFF2C8178) : cat.color),
+                      const SizedBox(width: 8),
+                      Text(
+                        cat.label,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                          color: isSelected ? const Color(0xFF1E293B) : const Color(0xFF475569),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: isSelected ? const Color(0xFF2C8178) : const Color(0xFFF1F5F9),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '$count',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: isSelected ? Colors.white : const Color(0xFF64748B),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
+  ({IconData icon, Color color}) _getFileIcon(String filename, String docType) {
+    final lowerName = filename.toLowerCase();
+    final dt = docType.toLowerCase();
+    if (lowerName.endsWith('.pdf')) {
+      return (icon: Icons.picture_as_pdf_outlined, color: const Color(0xFFE11D48));
+    } else if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg') || lowerName.endsWith('.png')) {
+      return (icon: Icons.image_outlined, color: const Color(0xFF2563EB));
+    } else if (dt.contains('aadhaar') || dt.contains('pan') || dt.contains('passport') || dt.contains('licence')) {
+      return (icon: Icons.badge_outlined, color: const Color(0xFF0D9488));
+    } else if (dt.contains('marksheet') || dt.contains('degree') || dt.contains('certificate')) {
+      return (icon: Icons.school_outlined, color: const Color(0xFF7C3AED));
+    } else if (dt.contains('bill') || dt.contains('invoice') || dt.contains('electricity')) {
+      return (icon: Icons.receipt_long_outlined, color: const Color(0xFFD97706));
+    } else {
+      return (icon: Icons.description_outlined, color: const Color(0xFF64748B));
+    }
+  }
+
+  Widget documentGrid(List<dynamic> rows) {
+    if (rows.isEmpty) {
+      return Container(
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.82),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: const Color(0xFFE5E7EB)),
+        ),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(18),
+                decoration: const BoxDecoration(
+                  color: Color(0xFFF1F5F9),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(Icons.folder_open_rounded, size: 36, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'No documents in this folder',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16, color: Color(0xFF1E293B)),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Upload a file, import from Drive, or clear active filters.',
+                style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.82),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      padding: const EdgeInsets.all(12),
+      child: GridView.builder(
+        itemCount: rows.length,
+        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+          maxCrossAxisExtent: 260,
+          mainAxisSpacing: 12,
+          crossAxisSpacing: 12,
+          childAspectRatio: 0.92,
+        ),
+        itemBuilder: (context, index) {
+          final row = rows[index] as Map<String, dynamic>;
+          final id = row['id'] as int;
+          final fileName = row['current_filename']?.toString() ??
+              row['filename']?.toString() ??
+              'Document';
+          final documentType = row['document_type']?.toString() ?? 'other';
+          final statusText = row['status']?.toString() ?? '-';
+          final isDriveDocument = _isDriveDocument(row);
+          final sizeClass = row['size_class']?.toString() ?? '';
+          final decision = row['decision']?.toString() ?? '';
+          final isSelected = selectedDocumentId == id;
+
+          final fileIcon = _getFileIcon(fileName, documentType);
+
+          return Material(
+            color: isSelected ? const Color(0xFFE5F3F0) : Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: () => selectDocument(id),
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: isSelected ? const Color(0xFF2C8178) : const Color(0xFFE2E8F0),
+                    width: isSelected ? 2 : 1,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: isSelected ? Colors.white : const Color(0xFFF1F5F9),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Icon(fileIcon.icon, color: fileIcon.color, size: 22),
+                        ),
+                        const Spacer(),
+                        if (sizeClass.isNotEmpty && sizeClass != 'UNKNOWN')
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF8FAFC),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: const Color(0xFFCBD5E1)),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.aspect_ratio_rounded, size: 11, color: Color(0xFF475569)),
+                                const SizedBox(width: 3),
+                                Text(
+                                  sizeClass,
+                                  style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: Color(0xFF334155)),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      fileName,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: Color(0xFF0F172A), height: 1.25),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      documentType.replaceAll('_', ' ').toUpperCase(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.grey[600]),
+                    ),
+                    const Spacer(),
+                    Row(
+                      children: [
+                        Icon(
+                          isDriveDocument ? Icons.cloud_outlined : Icons.computer_outlined,
+                          size: 14,
+                          color: isDriveDocument ? const Color(0xFF2563EB) : const Color(0xFF0D9488),
+                        ),
+                        const Spacer(),
+                        decisionChip(decision, status: statusText),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _showPhoneScannerDialog() async {
+    await showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.phone_android_rounded, color: Color(0xFF2C8178)),
+            SizedBox(width: 10),
+            Text('Mobile Document Scanner'),
+          ],
+        ),
+        content: SizedBox(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'DocVault operates local-first on your Wi-Fi network. You can capture identity cards or marksheets on your phone and file them into this desktop vault.',
+                style: TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.4),
+              ),
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.wifi_rounded, size: 16, color: Color(0xFF2C8178)),
+                        SizedBox(width: 8),
+                        Text('Local Host Address', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    SelectableText(
+                      '${baseUrlController.text.trim()}/mobile?token=${tokenController.text.trim()}',
+                      style: const TextStyle(fontSize: 12, fontFamily: 'monospace', color: Color(0xFF0F172A)),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+              const Text(
+                'Available Mobile Workflows:',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+              ),
+              const SizedBox(height: 8),
+              const ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(Icons.cloud_upload_outlined, color: Color(0xFF2563EB)),
+                title: Text('Google Drive Mobile Scan (Recommended)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                subtitle: Text('Snap doc in Drive app -> Auto-synced and filed here.', style: TextStyle(fontSize: 12)),
+              ),
+              const ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(Icons.camera_alt_outlined, color: Color(0xFF0D9488)),
+                title: Text('Direct Document Upload', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                subtitle: Text('Upload camera photos or PDFs from this device.', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          OutlinedButton.icon(
+            onPressed: () {
+              Navigator.pop(context);
+              uploadDocument();
+            },
+            icon: const Icon(Icons.file_upload_outlined, size: 16),
+            label: const Text('Upload photo / PDF'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget documentsPage() {
     final visibleDocuments = _filteredDocuments;
     final availableTags = (categoryData?['tags'] as List<dynamic>? ?? [])
@@ -3949,9 +4369,16 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: loading ? null : resetSearch,
               icon: const Icon(Icons.filter_alt_off_outlined),
             ),
+            OutlinedButton.icon(
+              onPressed: _showPhoneScannerDialog,
+              icon: const Icon(Icons.qr_code_scanner_rounded, size: 17),
+              label: const Text('Phone scanner'),
+            ),
           ],
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
+        _buildCategoryFolderBar(),
+        const SizedBox(height: 10),
         Row(
           children: [
             if (driveSources.isNotEmpty)
@@ -3979,6 +4406,29 @@ class _HomeScreenState extends State<HomeScreen> {
               icon: Icon(showFilters ? Icons.close_rounded : Icons.tune_rounded, size: 16),
               label: const Text('Filters'),
             ),
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: 'Grid view',
+              icon: Icon(Icons.grid_view_rounded,
+                  size: 20,
+                  color: isGridView ? const Color(0xFF2C8178) : Colors.grey[400]),
+              onPressed: () => setState(() => isGridView = true),
+            ),
+            IconButton(
+              tooltip: 'List view',
+              icon: Icon(Icons.view_list_rounded,
+                  size: 20,
+                  color: !isGridView ? const Color(0xFF2C8178) : Colors.grey[400]),
+              onPressed: () => setState(() => isGridView = false),
+            ),
+            if (selectedCategoryFolder != 'all') ...[
+              const SizedBox(width: 8),
+              ActionChip(
+                avatar: const Icon(Icons.close_rounded, size: 14),
+                label: Text('Folder: ${_categoryLabel(selectedCategoryFolder)}'),
+                onPressed: () => setState(() => selectedCategoryFolder = 'all'),
+              ),
+            ],
             const Spacer(),
             Text('${visibleDocuments.length} documents',
                 style: TextStyle(fontSize: 12, color: Colors.grey[600])),
@@ -4076,7 +4526,12 @@ class _HomeScreenState extends State<HomeScreen> {
         Expanded(
           child: Row(
             children: [
-              Expanded(flex: 3, child: documentTable(visibleDocuments)),
+              Expanded(
+                flex: 3,
+                child: isGridView
+                    ? documentGrid(visibleDocuments)
+                    : documentTable(visibleDocuments),
+              ),
               const SizedBox(width: 16),
               Expanded(flex: 2, child: detailPanel()),
             ],

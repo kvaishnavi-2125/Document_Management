@@ -118,14 +118,17 @@ def _prepared_tesseract_images(path: Path) -> list[Image.Image]:
 def _tesseract_text_and_confidence(image: Image.Image, config: str) -> tuple[str, float]:
     data = pytesseract.image_to_data(image, config=config, output_type=pytesseract.Output.DICT)
     confidences = []
-    for value in data.get("conf", []):
+    words = []
+    for word, val in zip(data.get("text", []), data.get("conf", [])):
+        if word and word.strip():
+            words.append(word.strip())
         try:
-            confidence = float(value)
+            confidence = float(val)
         except (TypeError, ValueError):
             continue
         if confidence >= 0:
             confidences.append(confidence)
-    text = pytesseract.image_to_string(image, config=config).strip()
+    text = " ".join(words)
     avg = sum(confidences) / len(confidences) if confidences else 0.0
     return text, avg / 100 if avg > 1 else avg
 
@@ -152,17 +155,41 @@ def _ocr_with_tesseract(path: Path, page: int) -> dict:
         return {"page": page, "text": "", "confidence": 0.0, "boxes": []}
     try:
         _configure_tesseract()
-        language_groups = _tesseract_language_groups(set(pytesseract.get_languages(config="")))
+        avail_langs = set(pytesseract.get_languages(config=""))
+        language_groups = _tesseract_language_groups(avail_langs)
         candidates: list[tuple[str, float]] = []
-        configs = [f"--oem 3 --psm {psm} -l {languages}" for languages in language_groups for psm in (6, 4, 3)]
-        for image in _prepared_tesseract_images(path):
-            for config in configs:
+        
+        # Primary pass: fast PSM 3 and 6 on best language group
+        best_lang = language_groups[0] if language_groups else "eng"
+        fast_configs = [f"--oem 3 --psm 3 -l {best_lang}", f"--oem 3 --psm 6 -l {best_lang}"]
+        prepared_images = _prepared_tesseract_images(path)
+        
+        for image in prepared_images:
+            for config in fast_configs:
                 try:
                     text, confidence = _tesseract_text_and_confidence(image, config)
                 except Exception:
                     continue
                 if text:
                     candidates.append((text, confidence))
+                    if len(text.strip()) > 60 and confidence > 0.55:
+                        return {"page": page, "text": text, "confidence": round(confidence, 3), "boxes": []}
+
+        if not candidates:
+            # Fallback to secondary configs only if primary failed completely
+            fallback_configs = [f"--oem 3 --psm {psm} -l {lang}" for lang in language_groups[1:3] for psm in (3, 6)]
+            for image in prepared_images[:1]:
+                for config in fallback_configs:
+                    try:
+                        text, confidence = _tesseract_text_and_confidence(image, config)
+                    except Exception:
+                        continue
+                    if text:
+                        candidates.append((text, confidence))
+                        break
+                if candidates:
+                    break
+
         if not candidates:
             return {"page": page, "text": "", "confidence": 0.0, "boxes": []}
 

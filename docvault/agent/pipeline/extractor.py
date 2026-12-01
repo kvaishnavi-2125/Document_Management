@@ -14,11 +14,13 @@ class ExtractedField:
     validated: bool = False
 
 
+DATE_PATTERN = r"([0-9]{1,2}[\/\-.][0-9]{1,2}[\/\-.][0-9]{2,4}|[0-9]{4}[\/\-.][0-9]{1,2}[\/\-.][0-9]{1,2})"
+
 LABEL_PATTERNS = {
     "name": r"(?:name|नाम)\s*[:\-]?\s*([A-Z][A-Za-z .]{2,80})",
     "father_name": r"(?:father'?s?\s*name|father)\s*[:\-]?\s*([A-Z][A-Za-z .]{2,80})",
-    "date_of_birth": r"(?:date of birth|dob|birth)\s*[:\-]?\s*([0-9]{1,2}[\/\-.][0-9]{1,2}[\/\-.][0-9]{2,4}|[0-9]{4}[\/\-.][0-9]{1,2}[\/\-.][0-9]{1,2})",
-    "date_of_expiry": r"(?:date of expiry|expiry|valid until)\s*[:\-]?\s*([0-9]{1,2}[\/\-.][0-9]{1,2}[\/\-.][0-9]{2,4})",
+    "date_of_birth": rf"(?:date of birth|dob|birth)\s*[:\-]?\s*{DATE_PATTERN}",
+    "date_of_expiry": rf"(?:date of expiry|expiry|valid until)\s*[:\-]?\s*{DATE_PATTERN}",
     "gender": r"\b(male|female|transgender|पुरुष|महिला)\b",
     "aadhaar_number": r"\b([2-9][0-9]{3}\s?[0-9]{4}\s?[0-9]{4})\b",
     "pan_number": r"\b([A-Z]{5}[0-9]{4}[A-Z])\b",
@@ -33,18 +35,18 @@ LABEL_PATTERNS = {
     "year": r"\b(20[0-9]{2}|19[0-9]{2})\b",
     "invoice_number": r"(?:invoice\s*(?:no|number|#)?\s*[:\-]?\s*)([A-Z0-9\-\/]+)",
     "vendor": r"(?:vendor|from|seller)\s*[:\-]?\s*([A-Za-z0-9 &,.'-]{3,80})",
-    "date": r"(?:date)\s*[:\-]?\s*([0-9]{1,2}[\/\-.][0-9]{1,2}[\/\-.][0-9]{2,4})",
+    "date": rf"(?:date)\s*[:\-]?\s*{DATE_PATTERN}",
     "total_amount": r"(?:total amount|grand total|amount due|total)\s*[:\-]?\s*(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.[0-9]{1,2})?)",
     "policy_number": r"(?:policy\s*(?:no|number)?)\s*[:\-]?\s*([A-Z0-9\-\/]+)",
     "holder_name": r"(?:holder|insured|policyholder)\s*[:\-]?\s*([A-Z][A-Za-z .]{2,80})",
-    "start_date": r"(?:start date|from)\s*[:\-]?\s*([0-9]{1,2}[\/\-.][0-9]{1,2}[\/\-.][0-9]{2,4})",
-    "expiry_date": r"(?:expiry date|to|valid till)\s*[:\-]?\s*([0-9]{1,2}[\/\-.][0-9]{1,2}[\/\-.][0-9]{2,4})",
+    "start_date": rf"(?:start date|from)\s*[:\-]?\s*{DATE_PATTERN}",
+    "expiry_date": rf"(?:expiry date|to|valid till)\s*[:\-]?\s*{DATE_PATTERN}",
     "customer_name": r"(?:customer name|consumer name|name)\s*[:\-]?\s*([A-Z][A-Za-z .]{2,80})",
     "provider": r"(?:provider|company|board)\s*[:\-]?\s*([A-Za-z0-9 &,.'-]{3,80})",
     "bill_number": r"(?:bill\s*(?:no|number)?)\s*[:\-]?\s*([A-Z0-9\-\/]+)",
-    "bill_date": r"(?:bill date)\s*[:\-]?\s*([0-9]{1,2}[\/\-.][0-9]{1,2}[\/\-.][0-9]{2,4})",
+    "bill_date": rf"(?:bill date)\s*[:\-]?\s*{DATE_PATTERN}",
     "amount": r"(?:amount|bill amount)\s*[:\-]?\s*(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.[0-9]{1,2})?)",
-    "due_date": r"(?:due date)\s*[:\-]?\s*([0-9]{1,2}[\/\-.][0-9]{1,2}[\/\-.][0-9]{2,4})",
+    "due_date": rf"(?:due date)\s*[:\-]?\s*{DATE_PATTERN}",
 }
 
 

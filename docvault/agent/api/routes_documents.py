@@ -426,6 +426,8 @@ def document_preview(document_id: int, reveal: bool = False):
         raise HTTPException(404, "Document file missing") from exc
     except (fitz.FileDataError, OSError, ValueError) as exc:
         raise HTTPException(400, "Could not render a preview for this document") from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, f"Document file unavailable: {exc}") from exc
     return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
@@ -718,8 +720,30 @@ def open_document_folder(document_id: int):
         row = conn.execute("SELECT current_path FROM documents WHERE id=?", (document_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Document not found")
-        path = Path(row["current_path"])
-        if not path.exists():
+        path = Path(row["current_path"]) if row["current_path"] else None
+        if not path or not path.exists():
+            drive_row = conn.execute(
+                "SELECT drive_file_id, drive_parent_id, web_view_link FROM drive_files WHERE document_id=?",
+                (document_id,),
+            ).fetchone()
+            if drive_row:
+                folder_id = drive_row["drive_parent_id"]
+                drive_url = (
+                    f"https://drive.google.com/drive/folders/{folder_id}"
+                    if folder_id
+                    else (drive_row["web_view_link"] or f"https://drive.google.com/file/d/{drive_row['drive_file_id']}/view")
+                )
+                import webbrowser
+                try:
+                    webbrowser.open(drive_url)
+                except Exception:
+                    pass
+                return {
+                    "document_id": document_id,
+                    "drive_url": drive_url,
+                    "status": "opened_drive",
+                    "message": "Opened Drive location in browser",
+                }
             raise HTTPException(404, "Document file does not exist on disk")
         import subprocess
         try:
@@ -830,7 +854,14 @@ def purpose_share_document(document_id: int, payload: PurposeSharePayload):
 
     plain_tmp = create_plaintext_temporary(src_path)
     try:
-        create_purpose_masked_copy(plain_tmp, dest_path, payload.purpose, aadhaar_number=aadhaar_num)
+        create_purpose_masked_copy(
+            plain_tmp,
+            dest_path,
+            payload.purpose,
+            aadhaar_number=aadhaar_num,
+            document_id=document_id,
+            sha256=doc_dict.get("sha256"),
+        )
     finally:
         schedule_temporary_cleanup(plain_tmp)
 

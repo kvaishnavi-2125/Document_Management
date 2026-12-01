@@ -207,8 +207,14 @@ DASHBOARD_HTML = """<!doctype html>
   </main>
   <script>
     const tokenInput = document.getElementById("token");
-    const saved = localStorage.getItem("docvaultToken");
-    if (saved) tokenInput.value = saved;
+    const urlParamToken = new URLSearchParams(window.location.search).get("token");
+    if (urlParamToken) {
+      tokenInput.value = urlParamToken;
+      localStorage.setItem("docvaultToken", urlParamToken);
+    } else {
+      const saved = localStorage.getItem("docvaultToken");
+      tokenInput.value = saved || "dev-local-token";
+    }
 
     function token() { return tokenInput.value.trim(); }
     function headers() { return {"X-API-Token": token()}; }
@@ -334,4 +340,39 @@ DASHBOARD_HTML = """<!doctype html>
 
 
 def dashboard_response() -> HTMLResponse:
-    return HTMLResponse(DASHBOARD_HTML)
+    try:
+        from docvault.agent.core.database import get_connection
+        with get_connection() as conn:
+            docs = conn.execute(
+                "SELECT * FROM documents ORDER BY COALESCE(processed_at, modified_at, created_at) DESC LIMIT 20"
+            ).fetchall()
+            review = conn.execute(
+                "SELECT * FROM documents WHERE status='needs_review' OR decision IN ('RED', 'YELLOW') LIMIT 10"
+            ).fetchall()
+            doc_count = conn.execute("SELECT COUNT(*) AS count FROM documents").fetchone()["count"]
+            review_count = len(review)
+
+        html = DASHBOARD_HTML
+        html = html.replace('<div class="value" id="documentsCount">-</div>', f'<div class="value" id="documentsCount">{doc_count}</div>')
+        html = html.replace('<div class="value" id="reviewCount">-</div>', f'<div class="value" id="reviewCount">{review_count}</div>')
+        html = html.replace('<div class="value" id="jobsDone">-</div>', '<div class="value" id="jobsDone">0</div>')
+        html = html.replace('<div class="value" id="systemState">-</div>', '<div class="value" id="systemState">OK</div>')
+
+        # Pre-render table rows
+        rows_html = "".join(
+            f"<tr><td>{d['current_filename']}</td><td>{d['document_type'] or 'other'}</td><td><span class='pill {d['decision'] or 'GREEN'}'>{d['decision'] or 'GREEN'}</span></td><td>{d['status']}</td><td>{float(d['classification_confidence'] or 0):.2f}</td></tr>"
+            for d in docs
+        )
+        table_html = f"<table><thead><tr><th>File</th><th>Type</th><th>Decision</th><th>Status</th><th>Confidence</th></tr></thead><tbody>{rows_html}</tbody></table>"
+        html = html.replace('<div id="documentsTable"></div>', f'<div id="documentsTable">{table_html}</div>')
+
+        # Pre-render review items
+        review_cards = "".join(
+            f"<div class='review-card'><div><strong>{r['current_filename']}</strong></div><div class='muted'>{r['document_type']} · <span class='pill {r['decision']}'>{r['decision']}</span> · {float(r['classification_confidence'] or 0):.2f}</div><div class='muted' style='margin-top:6px;'>{(r['ocr_preview'] or '')[:160]}</div></div>"
+            for r in review
+        )
+        html = html.replace('<div id="reviewList"></div>', f'<div id="reviewList">{review_cards}</div>')
+
+        return HTMLResponse(html)
+    except Exception:
+        return HTMLResponse(DASHBOARD_HTML)

@@ -75,11 +75,40 @@ def _expiry_answer(question: str, include_local: bool = False) -> dict[str, obje
     elif not docs:
         answer = "No documents are expired." if is_expired else f"No documents expire within {window_days} days."
     else:
-        heading = "Expired documents:" if is_expired else f"Documents expiring within {window_days} days:"
-        answer = heading + "\n" + "\n".join(
-            f"• {_document_label(row)} — {row['expiry_date']}"
-            for row in docs
-        )
+        if is_expired:
+            heading = "Expired documents:"
+            answer = heading + "\n" + "\n".join(
+                f"• {_document_label(row)} — {row['expiry_date']}"
+                for row in docs
+            )
+        else:
+            # Group into 1-month and 3-month prior windows for clear agentic notification
+            one_month_docs = []
+            three_month_docs = []
+            for r in docs:
+                try:
+                    exp_dt = date.fromisoformat(str(r["expiry_date"])[:10])
+                    rem = (exp_dt - today).days
+                except (ValueError, TypeError):
+                    rem = 999
+                if rem <= 30:
+                    one_month_docs.append((r, rem))
+                else:
+                    three_month_docs.append((r, rem))
+
+            parts = [f"Documents expiring within {window_days} days:"]
+            if one_month_docs:
+                parts.append("\n🔴 1-Month Prior Alerts (Expiring within 30 days):")
+                for r, rem in one_month_docs:
+                    parts.append(f"• {_document_label(r)} — {r['expiry_date']} ({rem} days left)")
+            if three_month_docs:
+                parts.append("\n🟡 3-Month Prior Notices (Expiring within 90 days):")
+                for r, rem in three_month_docs:
+                    parts.append(f"• {_document_label(r)} — {r['expiry_date']} ({rem} days left)")
+            if not one_month_docs and not three_month_docs:
+                for row in docs:
+                    parts.append(f"• {_document_label(row)} — {row['expiry_date']}")
+            answer = "\n".join(parts)
         if len(rows) > 20:
             answer += "\nShowing the first 20 matches."
     return {"answer": answer, "documents": [dict(row) for row in docs], "intent": "expiry"}
@@ -389,6 +418,24 @@ def chat(payload: ChatQuestion):
     # Review query check
     if ("review" in normalized and any(k in normalized for k in ("need", "pending", "wait", "to review", "queue", "attention"))) or "needs review" in normalized or "needing review" in normalized:
         return _review_answer()
+
+    # Email subsystem query check
+    if "email" in normalized and any(k in normalized for k in ("how", "can i", "send", "receive", "intake", "secure", "work", "smtp", "imap", "status")):
+        from docvault.agent.email_service import public_email_settings
+        cfg = public_email_settings()
+        status_txt = "Configured (Ready)" if cfg.get("configured") else "Not configured yet (Configure in Desktop Settings)"
+        imap_txt = "Active (Monitoring Inbox)" if cfg.get("imap_enabled") else "Inactive"
+        return {
+            "answer": (
+                f"📧 **DocVault Secure Email Subsystem:**\n\n"
+                f"• **Sending (SMTP):** Directly send DPAPI-protected documents as attachments over encrypted TLS/STARTTLS.\n"
+                f"• **Receiving (IMAP Intake):** Automatically scans unread inbox emails for attachments, extracts text via OCR, tests ISO ID-1 physical dimensions, and stores them in your vault.\n"
+                f"• **Automated Filing Rules:** Auto-forwards classified document categories to specific recipients.\n\n"
+                f"• **Current Status:** SMTP Delivery: {status_txt} | IMAP Intake: {imap_txt}."
+            ),
+            "documents": [],
+            "intent": "email_status",
+        }
 
     # Field query check
     field_result = _field_answer(question, include_local=include_local)

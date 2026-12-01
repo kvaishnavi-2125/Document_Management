@@ -200,20 +200,24 @@ def create_expiry_reminders(local_only: bool = False):
             except ValueError:
                 continue
             remaining = (expires - today).days
-            if remaining < 0 or remaining > 30:
+            if remaining < 0 or remaining > 90:
                 continue
-            days_before = 7 if remaining <= 7 else 30
-            reminder_date = expires - timedelta(days=days_before)
-            if reminder_date < today:
-                reminder_date = today
+
+            if remaining > 30:
+                reminder_date = max(today, expires - timedelta(days=90))
+                tier_label = "3-Month Expiry Notice"
+            elif remaining > 7:
+                reminder_date = max(today, expires - timedelta(days=30))
+                tier_label = "1-Month Expiry Alert"
+            else:
+                reminder_date = max(today, expires - timedelta(days=7))
+                tier_label = "Critical Expiry Alert"
+
             message = (
-                f"Expiry reminder: {row['current_filename']} "
-                f"expires {expires.isoformat()} in {remaining} days"
+                f"{tier_label}: {row['current_filename']} "
+                f"expires on {expires.isoformat()} ({remaining} days remaining)"
             )
-            prefix = (
-                f"Expiry reminder: {row['current_filename']} "
-                f"expires {expires.isoformat()} "
-            )
+            prefix = f"{tier_label}: {row['current_filename']}" 
             exists = conn.execute(
                 """
                 SELECT 1 FROM reminders
@@ -258,23 +262,46 @@ def ask_local_documents(payload: QuestionPayload):
         and settings.local_generation_enabled
         and sources
     )
-    answer = (
-        _generate_local_answer(payload.question, sources, payload.history)
-        if generated
-        else (
-            (
-                f"I found {len(sources)} relevant document(s) in your local library:\n"
-                + "\n".join(
-                    f"• {source['filename']} "
-                    f"({source['document_type'] or 'unclassified'}): {source['excerpt']}"
-                    for source in sources
-                )
+
+    if generated:
+        answer = _generate_local_answer(payload.question, sources, payload.history)
+    elif sources:
+        answer = (
+            f"I found {len(sources)} relevant document(s) in your local library:\n"
+            + "\n".join(
+                f"• {source['filename']} "
+                f"({source['document_type'] or 'unclassified'}): {source['excerpt']}"
+                for source in sources
             )
-            if sources
-            else "I couldn't find a matching document in your local library. "
-            "Try a document name, type, or words from its contents."
         )
-    )
+    else:
+        # Check agentic intents when no direct term matches
+        normalized = payload.question.strip().casefold()
+        from docvault.agent.api.routes_assistant import (
+            _expiry_answer,
+            _field_answer,
+            _review_answer,
+        )
+        if normalized in {"hi", "hello", "hey", "good morning", "good afternoon", "good evening", "help"}:
+            answer = (
+                "Hi! I'm your local DocVault agentic assistant. "
+                "I can find your documents, look up sensitive details (PAN, Aadhaar, roll numbers), "
+                "track upcoming expiry dates (1-month & 3-month alerts), and manage the review queue."
+            )
+        elif ("review" in normalized and any(k in normalized for k in ("need", "pending", "wait", "to review", "queue", "attention"))) or "needs review" in normalized:
+            answer = _review_answer()["answer"]
+        elif any(word in normalized for word in ("expir", "valid until", "valid till", "expire", "1 month", "3 month")):
+            answer = _expiry_answer(payload.question, include_local=True)["answer"]
+        else:
+            field_res = _field_answer(payload.question, include_local=True)
+            if field_res:
+                answer = field_res["answer"]
+            else:
+                answer = (
+                    "I couldn't find a matching document in your local library. "
+                    "Try a document name, type, or words from its contents."
+                )
+
     return {
         "mode": "local_ollama_rag" if generated else "local_extractive_retrieval",
         "answer": answer,
