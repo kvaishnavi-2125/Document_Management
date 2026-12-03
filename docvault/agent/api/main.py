@@ -4,6 +4,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from docvault.agent.core.database import init_db
 from docvault.agent.core.logging_config import configure_logging
@@ -27,6 +28,7 @@ def create_app() -> FastAPI:
     configure_logging()
     init_db()
     app = FastAPI(title="DocVault API", version="0.4.0")
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^chrome-extension://[a-p]{32}$",

@@ -75,27 +75,26 @@ DocVault provides three distinct operational interfaces tailored for diverse int
 ### 1. Flutter Windows Desktop Application
 - **Path:** `frontend_flutter/`
 - **Capabilities:**
-  - Modern, responsive desktop dashboard built with Flutter 3.x for Windows 10/11.
+  - Modern, responsive desktop dashboard built with Flutter 3.x for Windows 10/11 (upgraded to `file_picker ^13.4.1` / `windows_file_picker` for native isolate `IFileOpenDialog` stability).
   - Interactive approved folder management (watchdog start/pause/resume/recursiveness).
   - Physical scanner bridge supporting 200, 300, and 600 DPI hardware acquisition.
   - Pre-save classification preview with human confirmation dialog and destination path selection.
-  - Built-in document search, tag management, encrypted review queue, and batch PDF merge exports.
+  - Context-aware document inspector: displays **Review Needed** (`Approve` / `Edit filing`) strictly on pending review items (`needs_review` / `review_recommended`), and groups actions cleanly (**Edit**, **Email**, **Save copy**, and a **More** menu for authenticated QR print, KYC watermark sharing, tags, ZIP export, PDF merge, and reprocess).
 
 ### 2. Mobile Companion PWA
 - **Path:** `docvault/agent/api/mobile.py`
 - **Capabilities:**
-  - Lightweight, responsive Progressive Web App designed for mobile browsers.
-  - Instant camera acquisition via HTML5 `capture` and WebRTC camera stream.
-  - Real-time pre-upload classification recommendations directly over local WiFi loopback.
-  - Purpose-bound sharing viewer with dynamic watermark and masked Aadhaar previews.
+  - Lightweight, responsive web app optimized with GZip compression (`GZipMiddleware`), compact `96 DPI` JPEG card thumbnails, and parallel metadata loading.
+  - Separate **Local**, **Drive**, and **All** source tabs with dynamic category and **Review** counts, plus inline Google Drive sync/connect controls on the Drive tab.
+  - Instant camera acquisition (`capture="environment"`) with pre-save classification modal (`Save Document`) that auto-confirms user-verified captures.
+  - Full multi-page document viewer (`/pages`, page-indexed previews, inline `/view`), 1-tap review approval & rename/type editing, conditional Aadhaar unmasking, purpose-watermarked KYC sharing, authenticated print download, delete, standalone SMTP email sending (works without Drive), and conversational Vault Assistant.
 
-### 3. Chrome Manifest V3 Browser Extension
-- **Path:** `chrome_extension/`
+### 3. Chrome Manifest V3 Browser Extension & Standalone Web Dashboard
+- **Paths:** `chrome_extension/`, `docvault/agent/api/dashboard.py`
 - **Capabilities:**
-  - Control panel for cloud storage integration operating inside Google Chrome.
-  - In-place Google Drive folder approval and synchronization over authenticated loopback API.
-  - Interactive in-browser review dialog overlaid directly onto Google Drive pages for low-confidence documents.
-  - Complete Drive write-back auto-organization with local temporary copy deletion.
+  - Google Drive folder approval, synchronization, and write-back organization over the authenticated loopback API without requiring the Flutter Desktop app open.
+  - Interactive in-browser review dialog overlaid directly onto Google Drive pages with **Unmask Aadhaar Preview** / **Hide Aadhaar Preview** toggling (`X-DocVault-Has-Aadhaar` / `X-DocVault-Masked` headers).
+  - Standalone browser dashboard at `http://127.0.0.1:8000/` with live search, review queue, SSE events, and Google Drive Connect / Add Folder / Sync controls.
   - IMAP/SMTP email connection configuration and automated attachment routing.
 
 ---
@@ -191,8 +190,9 @@ The system was evaluated against a multi-generational benchmark dataset ($N = 39
 ├── chrome_extension/               # Chrome MV3 Extension for Google Drive sync & email
 │   ├── manifest.json               # Extension manifest (MV3, tabs, storage, alarms)
 │   ├── popup.html / popup.js       # Extension UI & Drive approval controls
+│   ├── drive_status.js             # In-page Google Drive overlay, search, chat & Aadhaar unmask
 │   ├── service_worker.js           # Background synchronization worker
-│   └── icons/                      # Extension launcher icons (16, 48, 128 px)
+│   └── icon-*.png                  # Extension launcher icons (16, 48, 128 px)
 │
 ├── config/                         # Declarative system configurations
 │   ├── doc_types.yaml              # Classifier weights, keywords, regex & size rules
@@ -326,20 +326,24 @@ python scripts\evaluate_synthetic.py
 
 ### 5. Launch DocVault
 
-DocVault includes a unified launcher (`run.py`):
+DocVault supports unified (`run.py`) and headless backend-only (`main.py`) modes so Desktop, Google Drive, and Mobile Companion can run together or independently:
 
 ```powershell
-# Mode 1: Launch Backend + Flutter Desktop App (Default)
+# Mode 1: Launch Backend + Flutter Desktop App + Drive sync (Default)
 python run.py --mode both
 
-# Mode 2: Launch Backend only (Local folder watching & Mobile PWA)
+# Mode 2: Launch Backend (local only) + Flutter Desktop App
 python run.py --mode local
 
-# Mode 3: Launch Backend in Google Drive sync mode (Chrome Extension)
+# Mode 3: Launch Google Drive backend only (Web Dashboard + Chrome Extension, no Flutter Desktop)
 python run.py --mode drive
+
+# Mode 4: Launch Headless Backend for Mobile Companion + Drive (no Flutter Desktop)
+python main.py --mode both
 ```
 
 Default API endpoint: `http://127.0.0.1:8000`  
+Mobile Companion: `http://127.0.0.1:8000/mobile`  
 Interactive Swagger docs: `http://127.0.0.1:8000/docs`
 
 ---

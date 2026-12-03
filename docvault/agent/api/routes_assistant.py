@@ -217,11 +217,11 @@ def _review_answer() -> dict[str, object]:
 def _field_answer(question: str, include_local: bool = False) -> dict[str, object] | None:
     normalized = question.casefold()
     target_field = None
-    if "pan" in normalized and any(k in normalized for k in ("number", "card", "what is", "my pan")):
+    if "pan" in normalized and any(k in normalized for k in ("number", "card", "what is", "my pan", "pan")):
         target_field = "pan_number"
-    elif "aadhaar" in normalized and any(k in normalized for k in ("number", "card", "what is", "my aadhaar")):
+    elif "aadhaar" in normalized and any(k in normalized for k in ("number", "card", "what is", "my aadhaar", "aadhaar")):
         target_field = "aadhaar_number"
-    elif "passport" in normalized and any(k in normalized for k in ("number", "my passport")):
+    elif "passport" in normalized and any(k in normalized for k in ("number", "my passport", "what is")):
         target_field = "passport_number"
     elif "roll" in normalized and any(k in normalized for k in ("number", "my roll")):
         target_field = "roll_number"
@@ -358,32 +358,40 @@ def _natural_language_answer(
         ]
 
     if settings.local_assistant_enabled and settings.local_generation_enabled:
-        answer = _generate_local_answer(question, sources, history)
-        mode = "local_ollama_rag" if include_local else "local_ollama_drive_rag"
-    elif sources:
+        try:
+            answer = _generate_local_answer(question, sources, history)
+            mode = "local_ollama_rag" if include_local else "local_ollama_drive_rag"
+            return {
+                "answer": answer,
+                "documents": sources,
+                "intent": "conversation",
+                "mode": mode,
+            }
+        except HTTPException:
+            pass
+
+    if sources:
         source_lines = []
         for source in sources:
             line = (
                 f"• {source['filename']} "
-                f"({source['document_type'] or 'unclassified'})"
+                f"({(source['document_type'] or 'other').replace('_', ' ')})"
             )
             if source["excerpt"]:
                 line += f"\n  “{source['excerpt']}”"
             source_lines.append(line)
         summary = "document" if len(sources) == 1 else "documents"
-        vault_label = "in your DocVault" if include_local else "in your connected Drive"
+        vault_label = "in your vault" if include_local else "in your connected Drive"
         answer = (
-            f"I found {len(sources)} relevant {summary} {vault_label}. "
-            "Here's what I can tell from the files indexed on this computer:\n"
+            f"I found {len(sources)} relevant {summary} {vault_label}:\n"
             + "\n".join(source_lines)
         )
         mode = "local_vault_retrieval" if include_local else "local_drive_retrieval"
     else:
-        vault_label = "in your local documents or connected Drive" if include_local else "in the Drive files"
+        vault_label = "in your documents" if include_local else "in the Drive files"
         answer = (
-            f"I couldn't find a matching document or answer {vault_label} "
-            "indexed on this computer. Try asking with a document name, type, or "
-            "a few words that appear in its text."
+            f"I couldn't find a matching document {vault_label}. "
+            "Try asking with a document name, type, or words inside the document."
         )
         mode = "local_vault_retrieval" if include_local else "local_drive_retrieval"
     return {
@@ -427,11 +435,10 @@ def chat(payload: ChatQuestion):
         imap_txt = "Active (Monitoring Inbox)" if cfg.get("imap_enabled") else "Inactive"
         return {
             "answer": (
-                f"📧 **DocVault Secure Email Subsystem:**\n\n"
-                f"• **Sending (SMTP):** Directly send DPAPI-protected documents as attachments over encrypted TLS/STARTTLS.\n"
-                f"• **Receiving (IMAP Intake):** Automatically scans unread inbox emails for attachments, extracts text via OCR, tests ISO ID-1 physical dimensions, and stores them in your vault.\n"
-                f"• **Automated Filing Rules:** Auto-forwards classified document categories to specific recipients.\n\n"
-                f"• **Current Status:** SMTP Delivery: {status_txt} | IMAP Intake: {imap_txt}."
+                f"Email Settings & Status:\n\n"
+                f"• Sending (SMTP): {status_txt}\n"
+                f"• Inbox Sync (IMAP): {imap_txt}\n\n"
+                f"Configure your email address and App Password in Settings to send documents directly."
             ),
             "documents": [],
             "intent": "email_status",

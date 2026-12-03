@@ -357,7 +357,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> pickFolder() async {
-    final selected = await FilePicker.platform
+    final selected = await FilePicker
         .getDirectoryPath(dialogTitle: 'Choose a folder DocVault may watch');
     if (selected == null) return;
     await runTask(() async {
@@ -895,9 +895,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> importMultipleDocuments() async {
-    final result = await FilePicker.platform.pickFiles(
+    final result = await FilePicker.pickFiles(
       dialogTitle: 'Import documents',
-      allowMultiple: true,
       type: FileType.custom,
       allowedExtensions: [
         'pdf',
@@ -913,8 +912,8 @@ class _HomeScreenState extends State<HomeScreen> {
       ],
     );
     final paths =
-        result?.files.map((file) => file.path).whereType<String>().toList();
-    if (paths == null || paths.isEmpty || !mounted) return;
+        result.map((file) => file.path).whereType<String>().toList();
+    if (paths.isEmpty || !mounted) return;
     final mode = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
@@ -958,21 +957,38 @@ class _HomeScreenState extends State<HomeScreen> {
     }, progressMessage: 'Processing inbox documents…');
   }
 
+  Future<void> _saveExportedBytes({
+    required String dialogTitle,
+    required String fileName,
+    required Future<List<int>> Function() fetchBytes,
+    required String successMessage,
+    String progressMessage = 'Working…',
+  }) async {
+    await runTask(() async {
+      final bytes = Uint8List.fromList(await fetchBytes());
+      final saved = await FilePicker.saveFile(
+        dialogTitle: dialogTitle,
+        fileName: fileName,
+        bytes: bytes,
+      );
+      if (saved != null) {
+        setMessage(successMessage);
+      }
+    }, progressMessage: progressMessage);
+  }
+
   Future<void> downloadSelected() async {
     final id = selectedDocumentId;
     if (id == null || selectedDocument == null) return;
     final filename =
         selectedDocument!['current_filename']?.toString() ?? 'document';
-    final destination = await FilePicker.platform.saveFile(
+    await _saveExportedBytes(
       dialogTitle: 'Save document copy',
       fileName: filename,
+      fetchBytes: () => api.getBytes('/api/documents/$id/download'),
+      successMessage: 'Document copy saved.',
+      progressMessage: 'Saving a copy of the document…',
     );
-    if (destination == null) return;
-    await runTask(() async {
-      final bytes = await api.getBytes('/api/documents/$id/download');
-      await File(destination).writeAsBytes(bytes, flush: true);
-      setMessage('Document copy saved.');
-    }, progressMessage: 'Saving a copy of the document…');
   }
 
   Future<void> printSelected() async {
@@ -1010,17 +1026,14 @@ class _HomeScreenState extends State<HomeScreen> {
       final base = docName.contains('.')
           ? docName.substring(0, docName.lastIndexOf('.'))
           : docName;
-      final destination = await FilePicker.platform.saveFile(
+      await _saveExportedBytes(
         dialogTitle: 'Save authenticated print copy',
         fileName: '${base}_authenticated.pdf',
+        fetchBytes: () =>
+            api.postBytes('/api/documents/$id/print?download=true', {}),
+        successMessage: 'Authenticated PDF with security mark saved.',
+        progressMessage: 'Generating authenticated print copy…',
       );
-      if (destination == null) return;
-      await runTask(() async {
-        final bytes =
-            await api.postBytes('/api/documents/$id/print?download=true', {});
-        await File(destination).writeAsBytes(bytes, flush: true);
-        setMessage('Authenticated PDF with security mark saved.');
-      }, progressMessage: 'Generating authenticated print copy…');
     } else {
       await runTask(() async {
         await api.postJson('/api/documents/$id/print', {});
@@ -1030,17 +1043,13 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _verifyPrintedCopy() async {
-    final picked = await FilePicker.platform.pickFiles(
+    final picked = await FilePicker.pickFile(
       dialogTitle: 'Select printed copy scan or photo to verify',
       type: FileType.custom,
       allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg'],
     );
-    if (picked == null ||
-        picked.files.isEmpty ||
-        picked.files.first.path == null) {
-      return;
-    }
-    final filePath = picked.files.first.path!;
+    final filePath = picked?.path;
+    if (filePath == null) return;
     await runTask(() async {
       final request = http.MultipartRequest(
           'POST', api.uri('/api/documents/verify-printed-copy'));
@@ -1184,18 +1193,15 @@ class _HomeScreenState extends State<HomeScreen> {
     final base = defaultName.contains('.')
         ? defaultName.substring(0, defaultName.lastIndexOf('.'))
         : defaultName;
-    final destination = await FilePicker.platform.saveFile(
+    await _saveExportedBytes(
       dialogTitle: 'Save purpose-stamped document',
       fileName: '${base}_${confirmed.replaceAll(" ", "_")}_shared.pdf',
+      fetchBytes: () => api.postBytes(
+          '/api/documents/$docId/purpose-share', {'purpose': confirmed}),
+      successMessage:
+          'Purpose-stamped copy saved with sensitive data masked.',
+      progressMessage: 'Applying purpose watermark and masking…',
     );
-    if (destination == null) return;
-
-    await runTask(() async {
-      final bytes = await api.postBytes(
-          '/api/documents/$docId/purpose-share', {'purpose': confirmed});
-      await File(destination).writeAsBytes(bytes, flush: true);
-      setMessage('Purpose-stamped copy saved with sensitive data masked.');
-    }, progressMessage: 'Applying purpose watermark and masking…');
   }
 
   Future<void> _showConsistencyAuditDialog() async {
@@ -1499,26 +1505,18 @@ class _HomeScreenState extends State<HomeScreen> {
                                         ? null
                                         : () async {
                                             Navigator.pop(ctx);
-                                            final destination =
-                                                await FilePicker.platform
-                                                    .saveFile(
+                                            await _saveExportedBytes(
                                               dialogTitle:
                                                   'Save Application Bundle PDF',
                                               fileName: '${cid}_bundle.pdf',
-                                            );
-                                            if (destination == null) return;
-                                            await runTask(() async {
-                                              final bytes = await api.postBytes(
+                                              fetchBytes: () => api.postBytes(
                                                   '/api/bundles/$cid/export',
-                                                  {});
-                                              await File(destination)
-                                                  .writeAsBytes(bytes,
-                                                      flush: true);
-                                              setMessage(
-                                                  'Application bundle with cover manifest exported.');
-                                            },
-                                                progressMessage:
-                                                    'Generating merged application bundle PDF…');
+                                                  {}),
+                                              successMessage:
+                                                  'Application bundle with cover manifest exported.',
+                                              progressMessage:
+                                                  'Generating merged application bundle PDF…',
+                                            );
                                           },
                                   ),
                                 ),
@@ -1690,31 +1688,23 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> exportMetadata() async {
-    final destination = await FilePicker.platform.saveFile(
+    await _saveExportedBytes(
       dialogTitle: 'Export document metadata',
       fileName: 'docvault-metadata.csv',
+      fetchBytes: () => api.getBytes('/api/export/documents.csv'),
+      successMessage: 'Metadata CSV exported.',
     );
-    if (destination == null) return;
-    await runTask(() async {
-      final bytes = await api.getBytes('/api/export/documents.csv');
-      await File(destination).writeAsBytes(bytes, flush: true);
-      setMessage('Metadata CSV exported.');
-    });
   }
 
   Future<void> exportSelectedArchive() async {
     final id = selectedDocumentId;
     if (id == null) return;
-    final destination = await FilePicker.platform.saveFile(
+    await _saveExportedBytes(
       dialogTitle: 'Export selected document',
       fileName: 'docvault-document-$id.zip',
+      fetchBytes: () => api.getBytes('/api/export/archive?ids=$id'),
+      successMessage: 'Document archive exported.',
     );
-    if (destination == null) return;
-    await runTask(() async {
-      final bytes = await api.getBytes('/api/export/archive?ids=$id');
-      await File(destination).writeAsBytes(bytes, flush: true);
-      setMessage('Document archive exported.');
-    });
   }
 
   Future<void> mergeDocuments() async {
@@ -1766,19 +1756,15 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     if (ids == null || ids.length < 2) return;
-    final destination = await FilePicker.platform.saveFile(
+    await _saveExportedBytes(
       dialogTitle: 'Save merged PDF',
       fileName: 'docvault-merged.pdf',
-    );
-    if (destination == null) return;
-    await runTask(() async {
-      final bytes = await api.postBytes(
+      fetchBytes: () => api.postBytes(
         '/api/documents/merge-pdf',
         {'ids': ids},
-      );
-      await File(destination).writeAsBytes(bytes, flush: true);
-      setMessage('Merged ${ids.length} documents into a PDF.');
-    });
+      ),
+      successMessage: 'Merged ${ids.length} documents into a PDF.',
+    );
   }
 
   Future<void> dryRunFolder(String folder) async {
@@ -2255,7 +2241,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> uploadDocument() async {
-    final result = await FilePicker.platform.pickFiles(
+    final picked = await FilePicker.pickFile(
       dialogTitle: 'Upload a document',
       type: FileType.custom,
       allowedExtensions: [
@@ -2271,7 +2257,7 @@ class _HomeScreenState extends State<HomeScreen> {
         'txt',
       ],
     );
-    final path = result?.files.single.path;
+    final path = picked?.path;
     if (path == null) return;
     if (!mounted) return;
     final filename = File(path).uri.pathSegments.last;
@@ -2454,7 +2440,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       OutlinedButton.icon(
                         onPressed: () async {
                           final path =
-                              await FilePicker.platform.getDirectoryPath(
+                              await FilePicker.getDirectoryPath(
                             dialogTitle: 'Choose where to save this document',
                           );
                           if (path != null) {
@@ -5899,7 +5885,11 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     final fields = doc['fields'] as List<dynamic>? ?? [];
+    final tags = doc['tags'] as List<dynamic>? ?? [];
     final fileName = doc['current_filename']?.toString() ?? 'Document';
+    final docStatus = doc['status']?.toString() ?? '';
+    final needsReview =
+        docStatus == 'needs_review' || docStatus == 'review_recommended';
 
     return Container(
       padding: const EdgeInsets.all(20),
@@ -5951,30 +5941,19 @@ class _HomeScreenState extends State<HomeScreen> {
                 style: TextStyle(color: Colors.grey[700], fontSize: 12),
               ),
             ],
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                const Expanded(
-                  child: Text('Tags',
-                      style: TextStyle(fontWeight: FontWeight.w800)),
-                ),
-                TextButton.icon(
-                  onPressed: editSelectedTags,
-                  icon: const Icon(Icons.sell_outlined, size: 17),
-                  label: const Text('Edit tags'),
-                ),
-              ],
-            ),
-            Wrap(
-              spacing: 6,
-              runSpacing: 2,
-              children: (doc['tags'] as List<dynamic>? ?? [])
-                  .map((tag) => Chip(
-                        visualDensity: VisualDensity.compact,
-                        label: Text(tag.toString()),
-                      ))
-                  .toList(),
-            ),
+            if (tags.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 2,
+                children: tags
+                    .map((tag) => Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(tag.toString()),
+                        ))
+                    .toList(),
+              ),
+            ],
             const SizedBox(height: 18),
             _sectionTitle('Document Preview'),
             const SizedBox(height: 10),
@@ -6072,89 +6051,172 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
             ],
             const SizedBox(height: 18),
-            _sectionTitle('Review'),
+            if (needsReview) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFFBEB),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFFDE68A)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Review Needed',
+                      style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF92400E)),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: approveSelected,
+                            icon: const Icon(Icons.check_circle_rounded,
+                                size: 18),
+                            label: const Text('Approve'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: const Color(0xFF10B981),
+                              foregroundColor: Colors.white,
+                              padding:
+                                  const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          onPressed: editSelectedMetadata,
+                          icon: const Icon(
+                              Icons.drive_file_rename_outline_rounded,
+                              size: 18),
+                          label: const Text('Edit filing'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+            _sectionTitle('Actions'),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: [
+                if (!needsReview)
+                  OutlinedButton.icon(
+                    onPressed: editSelectedMetadata,
+                    icon: const Icon(Icons.drive_file_rename_outline_rounded,
+                        size: 17),
+                    label: const Text('Edit'),
+                  ),
                 OutlinedButton.icon(
-                  onPressed: editSelectedMetadata,
-                  icon: const Icon(Icons.drive_file_rename_outline_rounded),
-                  label: const Text('Edit filing'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: reprocessSelected,
-                  icon: const Icon(Icons.refresh_rounded),
-                  label: const Text('Reprocess'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: approveSelected,
-                icon: const Icon(Icons.check_circle_rounded),
-                label: const Text('Approve document'),
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF10B981),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12)),
-                ),
-              ),
-            ),
-            const SizedBox(height: 8),
-            ExpansionTile(
-              tilePadding: const EdgeInsets.symmetric(horizontal: 12),
-              childrenPadding: const EdgeInsets.only(bottom: 8),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12)),
-              collapsedShape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12)),
-              backgroundColor: const Color(0xFFF8FAFC),
-              collapsedBackgroundColor: const Color(0xFFF8FAFC),
-              title: const Text('More actions'),
-              subtitle: const Text('Email, save, export, print or merge'),
-              leading: const Icon(Icons.more_horiz_rounded),
-              children: [
-                ListTile(
-                  leading: const Icon(Icons.email_outlined),
-                  title: Text(emailData['configured'] == true
-                      ? 'Email document'
-                      : 'Set up email'),
-                  onTap: emailData['configured'] == true
+                  onPressed: emailData['configured'] == true
                       ? emailSelected
                       : configureEmail,
+                  icon: const Icon(Icons.email_outlined, size: 17),
+                  label: Text(emailData['configured'] == true
+                      ? 'Email'
+                      : 'Set up email'),
                 ),
-                ListTile(
-                  leading: const Icon(Icons.download_outlined),
-                  title: const Text('Save a copy'),
-                  onTap: downloadSelected,
+                OutlinedButton.icon(
+                  onPressed: downloadSelected,
+                  icon: const Icon(Icons.download_outlined, size: 17),
+                  label: const Text('Save copy'),
                 ),
-                ListTile(
-                  leading: const Icon(Icons.archive_outlined),
-                  title: const Text('Export ZIP'),
-                  onTap: exportSelectedArchive,
-                ),
-                ListTile(
-                  leading: const Icon(Icons.print_outlined),
-                  title: const Text('Print with authentication mark'),
-                  subtitle: const Text('Send to printer or save PDF with HMAC QR mark'),
-                  onTap: printSelected,
-                ),
-                ListTile(
-                  leading: const Icon(Icons.verified_user_outlined),
-                  title: const Text('Share with purpose watermark'),
-                  subtitle: const Text('Export masked Aadhaar with purpose stamp'),
-                  onTap: () => _showPurposeShareDialog(doc['id'] as int, fileName),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.picture_as_pdf_outlined),
-                  title: const Text('Merge to PDF'),
-                  onTap: mergeDocuments,
+                PopupMenuButton<String>(
+                  tooltip: 'More actions',
+                  onSelected: (value) {
+                    switch (value) {
+                      case 'print':
+                        printSelected();
+                      case 'watermark':
+                        _showPurposeShareDialog(doc['id'] as int, fileName);
+                      case 'tags':
+                        editSelectedTags();
+                      case 'zip':
+                        exportSelectedArchive();
+                      case 'merge':
+                        mergeDocuments();
+                      case 'reprocess':
+                        reprocessSelected();
+                    }
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(
+                      value: 'print',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.print_outlined),
+                        title: Text('Print with QR mark'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'watermark',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.verified_user_outlined),
+                        title: Text('Share KYC watermark'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'tags',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.sell_outlined),
+                        title: Text('Edit tags'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'zip',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.archive_outlined),
+                        title: Text('Export ZIP'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'merge',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.picture_as_pdf_outlined),
+                        title: Text('Merge to PDF'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'reprocess',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.refresh_rounded),
+                        title: Text('Reprocess'),
+                      ),
+                    ),
+                  ],
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 9),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: const Color(0xFFCBD5E1)),
+                      borderRadius: BorderRadius.circular(20),
+                      color: const Color(0xFFF8FAFC),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.more_horiz_rounded, size: 18),
+                        SizedBox(width: 6),
+                        Text('More',
+                            style: TextStyle(
+                                fontSize: 13, fontWeight: FontWeight.w600)),
+                      ],
+                    ),
+                  ),
                 ),
               ],
             ),

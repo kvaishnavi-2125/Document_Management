@@ -46,6 +46,8 @@ def approve(document_id: int):
         return approve_document(document_id)
     except DocumentNotAwaitingReviewError as exc:
         raise HTTPException(409, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
 

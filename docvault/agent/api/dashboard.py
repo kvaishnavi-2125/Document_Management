@@ -195,6 +195,19 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
       <div>
         <div class="panel">
+          <h2>Google Drive</h2>
+          <div id="driveStatusLine" class="muted" style="margin-bottom:10px;">Checking Drive status...</div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+            <button id="driveConnectBtn">Connect Drive</button>
+            <button class="secondary" id="driveSyncBtn">Sync Drive Now</button>
+          </div>
+          <div style="display:flex; gap:8px; margin-bottom:10px;">
+            <input id="driveFolderInput" placeholder="Paste Google Drive folder URL or ID..." />
+            <button class="secondary" id="driveAddBtn">Add Folder</button>
+          </div>
+          <div id="driveSourcesList"></div>
+        </div>
+        <div class="panel">
           <h2>Review Queue</h2>
           <div id="reviewList"></div>
         </div>
@@ -221,10 +234,90 @@ DASHBOARD_HTML = """<!doctype html>
     function text(value) { return value === null || value === undefined || value === "" ? "-" : String(value); }
     function pill(value) { return `<span class="pill ${text(value)}">${text(value)}</span>`; }
 
-    async function api(path) {
-      const res = await fetch(path, {headers: headers()});
-      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    async function api(path, options = {}) {
+      const res = await fetch(path, {
+        ...options,
+        headers: { ...headers(), ...(options.headers || {}) },
+      });
+      if (!res.ok) {
+        let msg = `${res.status} ${res.statusText}`;
+        try {
+          const err = await res.json();
+          if (err && err.detail) msg = err.detail;
+        } catch (_) {}
+        throw new Error(msg);
+      }
       return res.json();
+    }
+
+    async function loadDriveStatus() {
+      const line = document.getElementById("driveStatusLine");
+      const list = document.getElementById("driveSourcesList");
+      try {
+        const d = await api("/api/drive/status");
+        const stateText = d.connected ? "Connected" : (d.configured ? "Ready to connect" : "Credentials missing");
+        line.innerHTML = `Status: <strong>${stateText}</strong>`;
+        const sources = d.sources || [];
+        if (!sources.length) {
+          list.innerHTML = `<div class="empty">No Google Drive folders added yet.</div>`;
+          return;
+        }
+        list.innerHTML = sources.map(s => `
+          <div style="border-top:1px solid var(--line); padding:8px 0; font-size:12.5px;">
+            <div><strong>${text(s.name)}</strong> · <span class="muted">${text(s.sync_status || "idle")}</span></div>
+            <div class="muted">Seen: ${s.files_seen || 0} · Downloaded: ${s.files_downloaded || 0}${s.last_error ? " · Error: " + text(s.last_error) : ""}</div>
+          </div>
+        `).join("");
+      } catch (err) {
+        line.textContent = `Drive unavailable: ${err.message}`;
+      }
+    }
+
+    async function connectDrive() {
+      const btn = document.getElementById("driveConnectBtn");
+      btn.disabled = true;
+      btn.textContent = "Connecting...";
+      try {
+        await api("/api/drive/connect", { method: "POST", headers: {"Content-Type": "application/json"}, body: "{}" });
+        await loadDriveStatus();
+      } catch (err) {
+        alert("Google Drive connect failed: " + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Connect Drive";
+      }
+    }
+
+    async function syncDriveNow() {
+      const btn = document.getElementById("driveSyncBtn");
+      btn.disabled = true;
+      btn.textContent = "Syncing...";
+      try {
+        await api("/api/drive/sync", { method: "POST" });
+        await Promise.allSettled([loadDriveStatus(), loadDocuments(), loadReview()]);
+      } catch (err) {
+        alert("Google Drive sync failed: " + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sync Drive Now";
+      }
+    }
+
+    async function addDriveFolder() {
+      const input = document.getElementById("driveFolderInput");
+      const folder = input.value.trim();
+      if (!folder) return;
+      try {
+        await api("/api/drive/sources", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ folder, recursive: true, writeback_enabled: false }),
+        });
+        input.value = "";
+        await loadDriveStatus();
+      } catch (err) {
+        alert("Could not add Drive folder: " + err.message);
+      }
     }
 
     async function loadStatus() {
@@ -320,7 +413,7 @@ DASHBOARD_HTML = """<!doctype html>
 
     async function refreshAll() {
       await loadStatus();
-      await Promise.allSettled([loadDocuments(), loadReview(), runSearch()]);
+      await Promise.allSettled([loadDocuments(), loadReview(), runSearch(), loadDriveStatus()]);
     }
 
     document.getElementById("saveToken").addEventListener("click", () => {
@@ -330,6 +423,9 @@ DASHBOARD_HTML = """<!doctype html>
     });
     document.getElementById("searchBtn").addEventListener("click", runSearch);
     document.getElementById("refreshBtn").addEventListener("click", refreshAll);
+    document.getElementById("driveConnectBtn").addEventListener("click", connectDrive);
+    document.getElementById("driveSyncBtn").addEventListener("click", syncDriveNow);
+    document.getElementById("driveAddBtn").addEventListener("click", addDriveFolder);
     refreshAll();
     connectEvents();
     setInterval(loadStatus, 5000);

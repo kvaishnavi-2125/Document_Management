@@ -49,14 +49,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return;
     }
     if (message.type === "DRIVE_PREVIEW") {
-      const response = await fetch(`${backend}/api/documents/${message.documentId}/preview`, { headers });
+      const query = message.reveal ? "?reveal=true" : "";
+      const response = await fetch(`${backend}/api/documents/${message.documentId}/preview${query}`, { headers });
       if (!response.ok) throw new Error(`Document preview returned HTTP ${response.status}.`);
       const bytes = new Uint8Array(await response.arrayBuffer());
       let binary = "";
       for (let offset = 0; offset < bytes.length; offset += 0x8000) {
         binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
       }
-      sendResponse({ ok: true, result: `data:${response.headers.get("content-type") || "image/png"};base64,${btoa(binary)}` });
+      const dataUrl = `data:${response.headers.get("content-type") || "image/png"};base64,${btoa(binary)}`;
+      sendResponse({
+        ok: true,
+        result: {
+          url: dataUrl,
+          hasAadhaar: response.headers.get("X-DocVault-Has-Aadhaar") === "1",
+          masked: response.headers.get("X-DocVault-Masked") === "1",
+        },
+      });
       return;
     }
     const routes = {

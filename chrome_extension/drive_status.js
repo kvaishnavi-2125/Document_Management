@@ -776,6 +776,20 @@
     previewFrame.append(element("p", "muted", "Loading document preview…"));
     content.append(previewFrame);
 
+    let revealed = false;
+    const revealBtn = element("button", "secondary", "Unmask Aadhaar Preview");
+    revealBtn.type = "button";
+    revealBtn.hidden = true;
+    revealBtn.style.marginTop = "8px";
+    revealBtn.style.padding = "7px 12px";
+    revealBtn.style.borderRadius = "7px";
+    revealBtn.style.border = "1px solid #cbd5e1";
+    revealBtn.style.background = "#e5f3f0";
+    revealBtn.style.color = "#245a54";
+    revealBtn.style.fontWeight = "600";
+    revealBtn.style.cursor = "pointer";
+    content.append(revealBtn);
+
     const filenameLabel = element("label", "", "Filename");
     const filename = document.createElement("input");
     filename.value = item.proposed_filename || item.current_filename || "";
@@ -884,21 +898,38 @@
     modal.append(modalHeader, content, footer);
     modalOverlay.replaceChildren(modal);
 
-    try {
-      const previewUrl = await send("DRIVE_PREVIEW", { documentId: item.id });
-      if (activeReviewId !== item.id) return;
-      const image = document.createElement("img");
-      image.alt = "Document preview";
-      image.src = previewUrl;
-      image.addEventListener("error", () => {
-        previewFrame.replaceChildren(element("p", "muted", "The preview could not be displayed."));
-      }, { once: true });
-      previewFrame.replaceChildren(image);
-    } catch (error) {
-      if (activeReviewId === item.id) {
-        previewFrame.replaceChildren(element("p", "error", `Preview unavailable: ${error.message}`));
+    async function loadReviewPreview(shouldReveal) {
+      try {
+        const previewData = await send("DRIVE_PREVIEW", { documentId: item.id, reveal: shouldReveal });
+        if (activeReviewId !== item.id) return;
+        const previewUrl = typeof previewData === "string" ? previewData : previewData?.url;
+        const hasAadhaar = typeof previewData === "object" && (previewData?.hasAadhaar || item.document_type === "aadhaar");
+        const isMasked = typeof previewData === "object" && previewData?.masked;
+        revealed = Boolean(shouldReveal && !isMasked);
+        revealBtn.hidden = !hasAadhaar;
+        revealBtn.textContent = revealed ? "Hide Aadhaar Preview" : "Unmask Aadhaar Preview";
+        const image = document.createElement("img");
+        image.alt = "Document preview";
+        image.src = previewUrl;
+        image.addEventListener("error", () => {
+          previewFrame.replaceChildren(element("p", "muted", "The preview could not be displayed."));
+        }, { once: true });
+        previewFrame.replaceChildren(image);
+      } catch (error) {
+        if (activeReviewId === item.id) {
+          previewFrame.replaceChildren(element("p", "error", `Preview unavailable: ${error.message}`));
+        }
       }
     }
+
+    revealBtn.addEventListener("click", () => {
+      revealBtn.disabled = true;
+      loadReviewPreview(!revealed).finally(() => {
+        revealBtn.disabled = false;
+      });
+    });
+
+    await loadReviewPreview(false);
   }
 
   function currentFolderId() {

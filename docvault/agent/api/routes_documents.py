@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import tempfile
 import textwrap
@@ -53,15 +54,32 @@ class DocumentTagsPayload(BaseModel):
     tags: list[str] = Field(max_length=50)
 
 
-def _render_preview(content: bytes, extension: str) -> bytes:
+def _render_preview(
+    content: bytes,
+    extension: str,
+    page_index: int = 0,
+    compact: bool = False,
+) -> tuple[bytes, str]:
+    if page_index < 0:
+        raise ValueError("Invalid page index")
     if extension == ".pdf":
         with fitz.open(stream=content, filetype="pdf") as document:
             if not document.page_count:
                 raise ValueError("The PDF contains no pages")
-            page = document[0]
+            if page_index >= document.page_count:
+                raise ValueError("Page index out of range")
+            page = document[page_index]
             rect = page.rect
-            scale = min(150 / 72, 4096 / max(rect.width, rect.height, 1))
-            return page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png")
+            target_dpi = 96 if compact else 150
+            max_dim = 1200 if compact else 4096
+            scale = min(target_dpi / 72, max_dim / max(rect.width, rect.height, 1))
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            if compact:
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                out = BytesIO()
+                img.save(out, format="JPEG", quality=82, optimize=True)
+                return out.getvalue(), "image/jpeg"
+            return pix.tobytes("png"), "image/png"
 
     if extension in {".docx", ".html", ".htm", ".txt"}:
         text = extract_source_text(content, extension)
@@ -79,8 +97,12 @@ def _render_preview(content: bytes, extension: str) -> bytes:
         ][:70]
         draw.multiline_text((40, 40), "\n".join(lines), fill=(25, 25, 25), font=font, spacing=8)
         output = BytesIO()
+        if compact:
+            preview.thumbnail((900, 1260))
+            preview.save(output, format="JPEG", quality=82, optimize=True)
+            return output.getvalue(), "image/jpeg"
         preview.save(output, format="PNG")
-        return output.getvalue()
+        return output.getvalue(), "image/png"
 
     with Image.open(BytesIO(content)) as image:
         image.seek(0)
@@ -88,8 +110,12 @@ def _render_preview(content: bytes, extension: str) -> bytes:
             raise ValueError("The image dimensions are too large for a preview")
         preview = ImageOps.exif_transpose(image).convert("RGB")
         output = BytesIO()
+        if compact:
+            preview.thumbnail((1000, 1400))
+            preview.save(output, format="JPEG", quality=82, optimize=True)
+            return output.getvalue(), "image/jpeg"
         preview.save(output, format="PNG")
-        return output.getvalue()
+        return output.getvalue(), "image/png"
 
 
 async def _store_upload(
@@ -163,12 +189,12 @@ async def preview_upload(file: UploadFile = File(...)):
         content = await file.read(get_settings().max_upload_bytes + 1)
         if len(content) > get_settings().max_upload_bytes:
             raise HTTPException(413, "Uploaded document exceeds the configured size limit")
-        preview = _render_preview(content, extension)
+        preview, media_type = _render_preview(content, extension)
     except (fitz.FileDataError, OSError, ValueError) as exc:
         raise HTTPException(400, "Could not render a preview for this document") from exc
     finally:
         await file.close()
-    return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
+    return Response(content=preview, media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/classify")
@@ -242,15 +268,18 @@ async def classify_upload(file: UploadFile = File(...)):
 
 
 @router.get("")
-def documents(local_only: bool = False):
-    source_filter = (
-        f"WHERE {local_only_document_predicate()}"
-        if local_only
-        else ""
-    )
+def documents(local_only: bool = False, source: Literal["all", "local", "drive"] = "all"):
+    local_expr = local_only_document_predicate("documents")
+    if local_only or source == "local":
+        source_filter = f"WHERE {local_expr}"
+    elif source == "drive":
+        source_filter = f"WHERE NOT ({local_expr})"
+    else:
+        source_filter = ""
     with get_connection() as conn:
         rows = conn.execute(
-            f"SELECT * FROM documents {source_filter} "
+            f"SELECT documents.*, CASE WHEN ({local_expr}) THEN 'local' ELSE 'drive' END AS source "
+            f"FROM documents {source_filter} "
             "ORDER BY modified_at DESC LIMIT 200"
         ).fetchall()
         total = conn.execute(
@@ -389,7 +418,7 @@ def process_inbox():
 
 
 @router.get("/{document_id}/preview")
-def document_preview(document_id: int, reveal: bool = False):
+def document_preview(document_id: int, reveal: bool = False, page: int = 0, compact: bool = False):
     with get_connection() as conn:
         row = conn.execute("SELECT current_path FROM documents WHERE id=?", (document_id,)).fetchone()
         if not row:
@@ -417,25 +446,88 @@ def document_preview(document_id: int, reveal: bool = False):
         with materialize_drive_document(document_id) as path:
             if path.stat().st_size > get_settings().max_upload_bytes:
                 raise HTTPException(413, "Document exceeds the configured preview size limit")
-            preview = (
-                _redacted_sensitive_preview()
-                if has_aadhaar and not reveal
-                else _render_preview(read_file_bytes(path), path.suffix.lower())
-            )
+            if has_aadhaar and not reveal:
+                preview, media_type = _redacted_sensitive_preview(), "image/png"
+            else:
+                preview, media_type = _render_preview(
+                    read_file_bytes(path),
+                    path.suffix.lower(),
+                    page_index=page,
+                    compact=compact,
+                )
     except FileNotFoundError as exc:
         raise HTTPException(404, "Document file missing") from exc
     except (fitz.FileDataError, OSError, ValueError) as exc:
         raise HTTPException(400, "Could not render a preview for this document") from exc
     except RuntimeError as exc:
         raise HTTPException(503, f"Document file unavailable: {exc}") from exc
-    return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
+    resp_headers = {"Cache-Control": "no-store"}
+    if has_aadhaar:
+        resp_headers["X-DocVault-Has-Aadhaar"] = "1"
+        if not reveal:
+            resp_headers["X-DocVault-Masked"] = "1"
+    return Response(content=preview, media_type=media_type, headers=resp_headers)
+
+
+@router.get("/{document_id}/pages")
+def document_pages(document_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT current_filename FROM documents WHERE id=?", (document_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Document not found")
+    try:
+        with materialize_drive_document(document_id) as path:
+            ext = path.suffix.lower()
+            page_count = 1
+            if ext == ".pdf":
+                with fitz.open(stream=read_file_bytes(path), filetype="pdf") as pdf:
+                    page_count = max(1, pdf.page_count)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Document file missing") from exc
+    except (fitz.FileDataError, OSError, ValueError) as exc:
+        raise HTTPException(400, f"Could not inspect document pages: {exc}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, f"Document file unavailable: {exc}") from exc
+    return {"page_count": page_count, "filename": Path(row["current_filename"]).name}
+
+
+@router.get("/{document_id}/view")
+def view_document(document_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT current_path,current_filename FROM documents WHERE id=?", (document_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Document not found")
+    try:
+        with materialize_drive_document(document_id) as path:
+            if path.stat().st_size > get_settings().max_upload_bytes:
+                raise HTTPException(413, "Document exceeds the configured download size limit")
+            plaintext_path = create_plaintext_temporary(path)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Document file missing") from exc
+    filename = Path(row["current_filename"]).name
+    media_type, _ = mimetypes.guess_type(filename)
+    return FileResponse(
+        plaintext_path,
+        filename=filename,
+        media_type=media_type or "application/octet-stream",
+        content_disposition_type="inline",
+        headers={"Cache-Control": "no-store"},
+        background=BackgroundTask(plaintext_path.unlink, missing_ok=True),
+    )
 
 
 def _redacted_sensitive_preview() -> bytes:
-    preview = Image.new("RGB", (1000, 1400), "white")
+    preview = Image.new("RGB", (720, 440), (241, 245, 249))
     draw = ImageDraw.Draw(preview)
-    text = "Sensitive Aadhaar-bearing preview hidden.\nUse the reveal control to view the source."
-    draw.multiline_text((40, 40), text, fill=(55, 65, 81), font=ImageFont.load_default(), spacing=8)
+    draw.rounded_rectangle([(24, 24), (696, 416)], radius=18, fill=(255, 255, 255), outline=(203, 213, 225), width=2)
+    try:
+        title_font = ImageFont.load_default(size=26)
+        sub_font = ImageFont.load_default(size=18)
+    except TypeError:
+        title_font = ImageFont.load_default()
+        sub_font = title_font
+    draw.text((360, 175), "Aadhaar Preview Hidden", fill=(15, 23, 42), font=title_font, anchor="mm")
+    draw.text((360, 235), "Tap 'Unmask Aadhaar Preview' below to view.", fill=(71, 85, 105), font=sub_font, anchor="mm")
     output = BytesIO()
     preview.save(output, format="PNG")
     return output.getvalue()
@@ -887,3 +979,30 @@ def _revert_document(document_id: int):
         return {"document_id": document_id, "path": str(path), "status": "reverted"}
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/{document_id}")
+def delete_document(document_id: int):
+    settings = get_settings()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT current_path, current_filename FROM documents WHERE id=?",
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Document not found")
+        current_path = Path(row["current_path"]) if row["current_path"] else None
+        for table in ("document_tags", "fields", "reminders", "corrections", "drive_files", "audit_log"):
+            conn.execute(f"DELETE FROM {table} WHERE document_id=?", (document_id,))
+        conn.execute("DELETE FROM documents_fts WHERE rowid=?", (document_id,))
+        conn.execute("DELETE FROM documents WHERE id=?", (document_id,))
+
+    if current_path and current_path.is_file():
+        try:
+            managed_root = settings.data_dir.resolve()
+            resolved_file = current_path.resolve()
+            if managed_root in resolved_file.parents:
+                resolved_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"document_id": document_id, "status": "deleted"}

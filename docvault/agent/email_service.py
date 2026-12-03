@@ -124,6 +124,10 @@ def send_message(
 
 
 def _smtp_client(settings: dict[str, Any]):
+    if settings.get("smtp_username") and not settings.get("smtp_password"):
+        raise ValueError(
+            "SMTP App Password is missing. Open Email Settings and enter your 16-character App Password."
+        )
     port = int(settings.get("smtp_port", 587))
     if port == 465:
         client = smtplib.SMTP_SSL(

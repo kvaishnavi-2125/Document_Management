@@ -237,12 +237,25 @@ def create_expiry_reminders(local_only: bool = False):
 
 @router.post("/ask")
 def ask_local_documents(payload: QuestionPayload):
+    stop_words = {
+        "a", "an", "and", "are", "can", "could", "did", "do", "does", "for",
+        "from", "have", "how", "i", "in", "is", "it", "me", "my", "need",
+        "needing", "of", "on", "or", "please", "soon", "tell", "that", "the",
+        "this", "to", "what", "when", "where", "which", "who", "with", "you",
+        "your", "document", "documents", "doc", "docs", "file", "files",
+    }
     history_text = " ".join(
         [message.content for message in payload.history if message.role == "user"][-2:]
     )
-    current_terms = re.findall(r"\w+", payload.question, flags=re.UNICODE)
-    history_terms = re.findall(r"\w+", history_text, flags=re.UNICODE)
-    terms = list(dict.fromkeys(current_terms + history_terms))[:20]
+    raw_terms = list(
+        dict.fromkeys(
+            re.findall(r"\w+", payload.question, flags=re.UNICODE)
+            + re.findall(r"\w+", history_text, flags=re.UNICODE)
+        )
+    )
+    terms = [t for t in raw_terms if t.casefold() not in stop_words and len(t) > 1][:20]
+    if not terms:
+        terms = raw_terms[:20]
     if not terms:
         raise HTTPException(400, "Question must contain searchable words")
     query = " OR ".join(f'"{term}"' for term in terms[:20])
@@ -263,44 +276,57 @@ def ask_local_documents(payload: QuestionPayload):
         and sources
     )
 
+    answer: str | None = None
     if generated:
-        answer = _generate_local_answer(payload.question, sources, payload.history)
-    elif sources:
-        answer = (
-            f"I found {len(sources)} relevant document(s) in your local library:\n"
-            + "\n".join(
-                f"• {source['filename']} "
-                f"({source['document_type'] or 'unclassified'}): {source['excerpt']}"
-                for source in sources
-            )
-        )
-    else:
-        # Check agentic intents when no direct term matches
+        try:
+            answer = _generate_local_answer(payload.question, sources, payload.history)
+        except HTTPException:
+            generated = False
+
+    if answer is None:
         normalized = payload.question.strip().casefold()
         from docvault.agent.api.routes_assistant import (
             _expiry_answer,
             _field_answer,
+            _inventory_answer,
+            _is_inventory_question,
             _review_answer,
         )
+
         if normalized in {"hi", "hello", "hey", "good morning", "good afternoon", "good evening", "help"}:
             answer = (
-                "Hi! I'm your local DocVault agentic assistant. "
-                "I can find your documents, look up sensitive details (PAN, Aadhaar, roll numbers), "
-                "track upcoming expiry dates (1-month & 3-month alerts), and manage the review queue."
+                "Hi! I'm your DocVault assistant. "
+                "Ask me to find your documents, check ID numbers (PAN, Aadhaar), "
+                "track upcoming expiry dates, or list files waiting for review."
             )
-        elif ("review" in normalized and any(k in normalized for k in ("need", "pending", "wait", "to review", "queue", "attention"))) or "needs review" in normalized:
+        elif ("review" in normalized and any(k in normalized for k in ("need", "pending", "wait", "to review", "queue", "attention", "what"))) or "needs review" in normalized:
             answer = _review_answer()["answer"]
         elif any(word in normalized for word in ("expir", "valid until", "valid till", "expire", "1 month", "3 month")):
-            answer = _expiry_answer(payload.question, include_local=True)["answer"]
+            exp_res = _expiry_answer(payload.question, include_local=True)
+            if exp_res.get("documents") or not sources:
+                answer = str(exp_res["answer"])
         else:
             field_res = _field_answer(payload.question, include_local=True)
             if field_res:
-                answer = field_res["answer"]
-            else:
-                answer = (
-                    "I couldn't find a matching document in your local library. "
-                    "Try a document name, type, or words from its contents."
+                answer = str(field_res["answer"])
+            elif _is_inventory_question(payload.question) and not sources:
+                answer = str(_inventory_answer(payload.question, include_local=True)["answer"])
+
+    if answer is None:
+        if sources:
+            answer = (
+                f"I found {len(sources)} relevant document(s) in your local library:\n"
+                + "\n".join(
+                    f"• {source['filename']} "
+                    f"({(source['document_type'] or 'other').replace('_', ' ')}): {source['excerpt']}"
+                    for source in sources
                 )
+            )
+        else:
+            answer = (
+                "I couldn't find a matching document in your local library. "
+                "Try a document name, type, or words from its contents."
+            )
 
     return {
         "mode": "local_ollama_rag" if generated else "local_extractive_retrieval",

@@ -11,6 +11,7 @@ from docvault.agent.core.database import get_connection
 from docvault.agent.core.protection import read_file_bytes
 from docvault.agent.email_service import (
     configure_email,
+    load_email_settings,
     poll_imap_intake,
     public_email_settings,
     send_message,
@@ -68,10 +69,18 @@ def update_email_config(payload: EmailSettingsPayload):
 
 @router.post("/test")
 def test_email():
+    if load_email_settings() is None:
+        raise HTTPException(400, "Email is not configured yet. Please enter your SMTP settings first.")
     try:
         test_smtp_connection()
-    except (ValueError, OSError, RuntimeError, smtplib.SMTPException) as exc:
-        raise HTTPException(502, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except smtplib.SMTPAuthenticationError as exc:
+        raise HTTPException(400, "Email login failed. Check your email address and App Password.") from exc
+    except smtplib.SMTPServerDisconnected as exc:
+        raise HTTPException(400, "Email server disconnected. Verify your Gmail App Password and SMTP port (587).") from exc
+    except (OSError, RuntimeError, smtplib.SMTPException) as exc:
+        raise HTTPException(502, f"Could not connect to email server: {exc}") from exc
     return {"status": "connected"}
 
 
@@ -103,7 +112,23 @@ def send_document(document_id: int, payload: SendDocumentPayload):
         )
     except FileNotFoundError as exc:
         raise HTTPException(404, "Document file missing") from exc
-    except (ValueError, RuntimeError, OSError, smtplib.SMTPException) as exc:
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except smtplib.SMTPAuthenticationError as exc:
+        raise HTTPException(400, "Email login failed. Check your email address and App Password.") from exc
+    except smtplib.SMTPServerDisconnected as exc:
+        raise HTTPException(400, "Email server disconnected. Verify your Gmail App Password and SMTP port (587).") from exc
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "not configured" in msg.lower():
+            raise HTTPException(400, msg) from exc
+        if "drive" in msg.lower() or "credentials" in msg.lower() or "oauth" in msg.lower():
+            raise HTTPException(
+                400,
+                "This file is stored only in Google Drive. Connect Google Drive first, or send a locally saved/scanned document.",
+            ) from exc
+        raise HTTPException(502, msg) from exc
+    except (OSError, smtplib.SMTPException) as exc:
         raise HTTPException(502, str(exc)) from exc
     return {"document_id": document_id, "status": "sent"}
 
